@@ -73,7 +73,25 @@ build_programs() {
 		$CC -O2 -static -Wall -idirafter "$KHDR" -o "$TOOLS_OUT/$(basename "$f" .c)" "$f"
 		${CROSS}strip "$TOOLS_OUT/$(basename "$f" .c)"
 	done
+	# n72-player: GStreamer (linked against the system's, not static)
+	say "n72-player"
+	sysroot_gst
+	$CC -O2 -Wall -idirafter "$KHDR" -o "$TOOLS_OUT/n72-player" "$A/pkg/n72-tools/player/n72-player.c" \
+		$(PKG_CONFIG_SYSROOT_DIR=/sysroot PKG_CONFIG_LIBDIR=/sysroot/usr/lib/pkgconfig:/sysroot/usr/share/pkgconfig \
+		  pkg-config --cflags --libs gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-allocators-1.0 libdrm)
+	${CROSS}strip "$TOOLS_OUT/n72-player"
 	ls "$TOOLS_OUT"
+}
+
+# GStreamer's headers in the cross sysroot: Alpine's gstreamer-dev and our
+# lean gst-plugins-base-dev (Alpine's pulls in Mesa); packages cached in
+# alpine-work/apk-cache, so later builds need no network.
+sysroot_gst() {
+	[ -f /sysroot/usr/lib/pkgconfig/gstreamer-video-1.0.pc ] && return 0
+	mkdir -p "$OUT/apk-cache"
+	apk add --root /sysroot --arch armhf --no-scripts --cache-dir "$OUT/apk-cache" \
+		--keys-dir /usr/share/apk/keys/armhf --allow-untrusted \
+		--repository "$REPO" gstreamer-dev gst-plugins-base-dev >/dev/null
 }
 
 # ---------------------------------------------------------------- packages
@@ -93,7 +111,7 @@ stage_pkg() {	# stage_pkg NAME: fill $STAGE/NAME with the package's files
 		install -Dm 0755 "$W/n72-ui-build/n72-ui" "$d/usr/bin/n72-ui"
 		mkdir -p "$d/usr/share/n72-ui/apps"
 		install -m 0644 "$W"/n72-ui/apps/*.app "$d/usr/share/n72-ui/apps/"
-		# the Video tile's clip, if there is one (not in git): MP4, for
+		# a demo clip for Files (root/Videos/Demo.mp4), if there is one (not in git): MP4, for
 		# n72-video (a raw .h264 stream has no timing)
 		[ -f "$W/n72-ramboot/tools/video/demo.mp4" ] &&
 			install -m 0644 "$W/n72-ramboot/tools/video/demo.mp4" "$d/usr/share/n72-ui/demo.mp4"
@@ -140,9 +158,9 @@ build_packages() {
 		-I "provider-priority:100" \
 		-I "depends:so:libc.musl-armhf.so.1"
 	mkpkg n72-ui "Touch launcher for the iPod touch 2G" \
-		-I "depends:openrc"
+		-I "depends:openrc n72-tools n72-yt gst-plugins-bad>=1.28.3-r51"
 	mkpkg n72-tools "iPod touch 2G tools: video player, decoder and display tests, audio, NAND image" \
-		-I "depends:kexec-tools gst-plugins-base gst-plugins-good gst-plugins-bad"
+		-I "depends:kexec-tools gstreamer libdrm gst-plugins-base gst-plugins-good gst-plugins-bad"
 	mkpkg n72-firmware "Firmware for the iPod touch 2G (from this device's iOS; local only)"
 	mkpkg n72-base "iPod touch 2G: services (USB networking, Wi-Fi, zram, clock)" \
 		-I "depends:openrc busybox-extras iproute2-minimal wpa_supplicant wpa_supplicant-openrc iw alsa-utils n72-firmware"

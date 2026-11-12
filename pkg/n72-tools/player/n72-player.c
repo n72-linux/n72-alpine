@@ -1,0 +1,820 @@
+// SPDX-License-Identifier: MIT
+/*
+ * n72-player FILE: play a video and its sound on the iPod touch 2G, on the
+ * display's video layer, under the launcher's playback controls.
+ *
+ * GStreamer (playbin) picks the hardware decoders (H.264 v4l2slh264dec,
+ * MPEG-4/H.263 v4l2mpeg4dec/v4l2h263dec); the pictures come to an appsink
+ * at their time and go to the video layer here (the n72-clcd KMS overlay
+ * plane that takes NV12: scaled and colour-converted by the controller).
+ * Upright, a decoded picture is shown where it is (its dma-buf imported);
+ * turned for landscape, it is copied a quarter turn into one of two
+ * buffers of our own (the controller cannot turn pictures; neither can the
+ * scaler on this chip, see SCALER-HW.md). Sound goes to ALSA's default.
+ *
+ * n72-player [--audio URI] [--title TITLE] FILE|URI: with --audio, the
+ * sound comes from that stream (YouTube's separate audio), in the same
+ * pipeline and clock; FILE|URI may be sound only.
+ *
+ * Control: datagrams to the abstract socket "@n72-player" (n72-ui):
+ *   play | pause | toggle | seek MS | skip +-MS | rot 0|90|270 | quit
+ *   status -> "playing|paused|ended POS_MS DUR_MS ROT\nTITLE"
+ * ROT is the screen's turn as LVGL counts it (90: the iPod lies on its
+ * right side, home button right... see n72-ui's rotation), which the
+ * picture follows. N72_PLAYER_ROT sets the starting one.
+ */
+#include <errno.h>
+#include <signal.h>
+#include <stddef.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <gst/gst.h>
+#include <gst/app/gstappsink.h>
+#include <gst/video/video.h>
+#include <gst/allocators/gstdmabuf.h>
+#include <glib-unix.h>
+
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+#include <drm_fourcc.h>
+
+#define SOCK_NAME "n72-player"
+
+static GstElement *pipe_;
+static GMainLoop *loop;
+static gboolean ended;
+static volatile int rot;		/* 0, 90, 270 */
+static char title[128];
+
+/* ------------------------------------------------------------ display */
+
+static int drm = -1;
+static uint32_t plane_id, crtc_id;
+static int scr_w = 320, scr_h = 480;
+static GMutex show_mx;
+static GstSample *shown;		/* the sample on screen (held while it is) */
+
+/* dma-bufs of decoded pictures, imported once each */
+#define NIMPORT 16
+static struct { int fd; uint32_t fb, handle; } imp[NIMPORT];
+static int nimp;
+
+/* our own buffers, for turned pictures */
+static struct {
+	uint32_t handle, fb, pitch;
+	uint8_t *map;
+	size_t size;
+	int w, h;		/* picture size */
+} dumb[2];
+static int dumb_cur;
+static uint8_t *stage;		/* a cached copy of the plane being turned */
+static size_t stage_size;
+
+static bool drm_open(void)
+{
+	char path[32];
+	int i;
+
+	for (i = 0; i < 8; i++) {
+		drmVersionPtr v;
+		drmModePlaneResPtr pr;
+		drmModeResPtr res;
+		uint32_t k;
+
+		snprintf(path, sizeof(path), "/dev/dri/card%d", i);
+		drm = open(path, O_RDWR | O_CLOEXEC);
+		if (drm < 0)
+			continue;
+		v = drmGetVersion(drm);
+		if (!v || strcmp(v->name, "n72-clcd")) {
+			if (v)
+				drmFreeVersion(v);
+			close(drm);
+			drm = -1;
+			continue;
+		}
+		drmFreeVersion(v);
+		drmSetClientCap(drm, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+		res = drmModeGetResources(drm);
+		if (!res || res->count_crtcs < 1)
+			break;
+		crtc_id = res->crtcs[0];
+		{
+			drmModeCrtcPtr c = drmModeGetCrtc(drm, crtc_id);
+
+			if (c && c->mode_valid) {
+				scr_w = c->mode.hdisplay;
+				scr_h = c->mode.vdisplay;
+			}
+			if (c)
+				drmModeFreeCrtc(c);
+		}
+		drmModeFreeResources(res);
+		pr = drmModeGetPlaneResources(drm);
+		for (k = 0; pr && k < pr->count_planes && !plane_id; k++) {
+			drmModePlanePtr p = drmModeGetPlane(drm, pr->planes[k]);
+			uint32_t f;
+
+			for (f = 0; p && f < p->count_formats; f++)
+				if (p->formats[f] == DRM_FORMAT_NV12)
+					plane_id = p->plane_id;
+			if (p)
+				drmModeFreePlane(p);
+		}
+		if (pr)
+			drmModeFreePlaneResources(pr);
+		return plane_id != 0;
+	}
+	fprintf(stderr, "n72-player: no n72-clcd video plane\n");
+	return false;
+}
+
+static void dumb_free(int i)
+{
+	struct drm_mode_destroy_dumb d = { .handle = dumb[i].handle };
+
+	if (!dumb[i].handle)
+		return;
+	drmModeRmFB(drm, dumb[i].fb);
+	munmap(dumb[i].map, dumb[i].size);
+	drmIoctl(drm, DRM_IOCTL_MODE_DESTROY_DUMB, &d);
+	memset(&dumb[i], 0, sizeof(dumb[i]));
+}
+
+/* An NV12 buffer of w x h (even sizes). */
+static bool dumb_get(int i, int w, int h)
+{
+	struct drm_mode_create_dumb c = { .width = (w + 15) & ~15, .height = h * 3 / 2, .bpp = 8 };
+	struct drm_mode_map_dumb m = { 0 };
+	uint32_t hs[4], ps[4], os[4] = { 0 };
+
+	if (dumb[i].handle && dumb[i].w == w && dumb[i].h == h)
+		return true;
+	dumb_free(i);
+	if (drmIoctl(drm, DRM_IOCTL_MODE_CREATE_DUMB, &c))
+		return false;
+	m.handle = c.handle;
+	dumb[i].handle = c.handle;
+	dumb[i].pitch = c.pitch;
+	dumb[i].size = c.size;
+	if (drmIoctl(drm, DRM_IOCTL_MODE_MAP_DUMB, &m))
+		goto fail;
+	dumb[i].map = mmap(NULL, c.size, PROT_READ | PROT_WRITE, MAP_SHARED, drm, m.offset);
+	if (dumb[i].map == MAP_FAILED)
+		goto fail;
+	hs[0] = hs[1] = c.handle;
+	ps[0] = ps[1] = c.pitch;
+	os[1] = c.pitch * h;
+	if (drmModeAddFB2(drm, w, h, DRM_FORMAT_NV12, hs, ps, os, &dumb[i].fb, 0))
+		goto fail;
+	dumb[i].w = w;
+	dumb[i].h = h;
+	return true;
+fail:
+	if (dumb[i].map && dumb[i].map != MAP_FAILED)
+		munmap(dumb[i].map, c.size);
+	dumb[i].map = NULL;
+	{
+		struct drm_mode_destroy_dumb d = { .handle = c.handle };
+
+		drmIoctl(drm, DRM_IOCTL_MODE_DESTROY_DUMB, &d);
+	}
+	memset(&dumb[i], 0, sizeof(dumb[i]));
+	return false;
+}
+
+static void imports_clear(void)
+{
+	int i;
+
+	for (i = 0; i < nimp; i++) {
+		struct drm_gem_close gc = { .handle = imp[i].handle };
+
+		drmModeRmFB(drm, imp[i].fb);
+		drmIoctl(drm, DRM_IOCTL_GEM_CLOSE, &gc);
+	}
+	nimp = 0;
+}
+
+/* A framebuffer on a decoded picture's dma-buf; 0 if it cannot be one. */
+static uint32_t import_fb(GstBuffer *b, const GstVideoInfo *vi)
+{
+	GstVideoMeta *vm = gst_buffer_get_video_meta(b);
+	GstMemory *mem;
+	uint32_t hs[4] = { 0 }, ps[4] = { 0 }, os[4] = { 0 }, h;
+	gsize skip;
+	int fd, i;
+
+	if (gst_buffer_n_memory(b) != 1)
+		return 0;
+	mem = gst_buffer_peek_memory(b, 0);
+	if (!gst_is_dmabuf_memory(mem))
+		return 0;
+	fd = gst_dmabuf_memory_get_fd(mem);
+	gst_memory_get_sizes(mem, &skip, NULL);
+	for (i = 0; i < nimp; i++)
+		if (imp[i].fd == fd)
+			return imp[i].fb;
+	if (nimp == NIMPORT)
+		imports_clear();
+	if (drmPrimeFDToHandle(drm, fd, &h))
+		return 0;
+	hs[0] = hs[1] = h;
+	for (i = 0; i < 2; i++) {
+		ps[i] = vm ? vm->stride[i] : GST_VIDEO_INFO_PLANE_STRIDE(vi, i);
+		os[i] = skip + (vm ? vm->offset[i] : GST_VIDEO_INFO_PLANE_OFFSET(vi, i));
+	}
+	imp[nimp].fd = fd;
+	imp[nimp].handle = h;
+	if (drmModeAddFB2(drm, GST_VIDEO_INFO_WIDTH(vi), GST_VIDEO_INFO_HEIGHT(vi),
+			  DRM_FORMAT_NV12, hs, ps, os, &imp[nimp].fb, 0)) {
+		struct drm_gem_close gc = { .handle = h };
+
+		drmIoctl(drm, DRM_IOCTL_GEM_CLOSE, &gc);
+		return 0;
+	}
+	return imp[nimp++].fb;
+}
+
+/*
+ * A quarter turn of an 8-bit plane (w x h, multiples of 4) into a h x w
+ * one. r 90: dst[y][x] = src[x][w-1-y]; r 270: dst[y][x] = src[h-1-x][y]
+ * (the picture turns with the screen: LVGL's rotation). Blocks of 4 x 4,
+ * word loads (the source is uncached: one word at a time is what costs).
+ */
+#define B(v, i) (((v) >> (8 * (i))) & 0xff)
+static void turn8(uint8_t *dst, int dp, const uint8_t *src, int sp, int w, int h, int r)
+{
+	int x, y, j;
+
+	for (y = 0; y < w; y += 4)
+		for (x = 0; x < h; x += 4) {
+			uint32_t s[4];
+
+			if (r == 90) {
+				int c = w - 4 - y;
+
+				for (j = 0; j < 4; j++)
+					s[j] = *(const uint32_t *)(src + (x + j) * sp + c);
+				for (j = 0; j < 4; j++)
+					*(uint32_t *)(dst + (y + j) * dp + x) =
+						B(s[0], 3 - j) | B(s[1], 3 - j) << 8 |
+						B(s[2], 3 - j) << 16 | B(s[3], 3 - j) << 24;
+			} else {
+				for (j = 0; j < 4; j++)
+					s[j] = *(const uint32_t *)(src + (h - 1 - x - j) * sp + y);
+				for (j = 0; j < 4; j++)
+					*(uint32_t *)(dst + (y + j) * dp + x) =
+						B(s[0], j) | B(s[1], j) << 8 |
+						B(s[2], j) << 16 | B(s[3], j) << 24;
+			}
+		}
+}
+
+/* The same for the 16-bit (Cb, Cr) plane: w x h pairs, even sizes. */
+static void turn16(uint8_t *dst, int dp, const uint8_t *src, int sp, int w, int h, int r)
+{
+	int x, y;
+
+	for (y = 0; y < w; y += 2)
+		for (x = 0; x < h; x += 2) {
+			uint32_t s0, s1;
+
+			if (r == 90) {
+				int c = (w - 2 - y) * 2;
+
+				s0 = *(const uint32_t *)(src + x * sp + c);
+				s1 = *(const uint32_t *)(src + (x + 1) * sp + c);
+				*(uint32_t *)(dst + y * dp + x * 2) = (s0 >> 16) | (s1 & 0xffff0000);
+				*(uint32_t *)(dst + (y + 1) * dp + x * 2) = (s0 & 0xffff) | s1 << 16;
+			} else {
+				s0 = *(const uint32_t *)(src + (h - 1 - x) * sp + y * 2);
+				s1 = *(const uint32_t *)(src + (h - 2 - x) * sp + y * 2);
+				*(uint32_t *)(dst + y * dp + x * 2) = (s0 & 0xffff) | s1 << 16;
+				*(uint32_t *)(dst + (y + 1) * dp + x * 2) = (s0 >> 16) | (s1 & 0xffff0000);
+			}
+		}
+}
+
+/* Show @s (NULL: the one on screen again, after a turn). */
+static void show(GstSample *s)
+{
+	GstVideoInfo vi;
+	GstBuffer *b;
+	uint32_t fb = 0;
+	int w, h, pw, ph, r = rot, dw, dh;
+
+	g_mutex_lock(&show_mx);
+	if (!s)
+		s = shown ? gst_sample_ref(shown) : NULL;
+	if (!s || !gst_video_info_from_caps(&vi, gst_sample_get_caps(s)) ||
+	    GST_VIDEO_INFO_FORMAT(&vi) != GST_VIDEO_FORMAT_NV12) {
+		if (s)
+			gst_sample_unref(s);
+		g_mutex_unlock(&show_mx);
+		return;
+	}
+	b = gst_sample_get_buffer(s);
+	w = GST_VIDEO_INFO_WIDTH(&vi);
+	h = GST_VIDEO_INFO_HEIGHT(&vi);
+	if (r && (w & 3 || h & 3))
+		r = 0;		/* (sizes the block turn cannot take: upright) */
+	if (r) {
+		GstVideoFrame f;
+
+		if (dumb_get(dumb_cur, h, w) && gst_video_frame_map(&f, &vi, b, GST_MAP_READ)) {
+			int d = dumb_cur;
+
+			int sy = GST_VIDEO_FRAME_PLANE_STRIDE(&f, 0);
+			int sc = GST_VIDEO_FRAME_PLANE_STRIDE(&f, 1);
+
+			/*
+			 * The decoder's buffers are uncached: read them in
+			 * bursts (memcpy's multi-word loads) into cached memory
+			 * first, then turn from there; word by word straight
+			 * from them took 9 ms a picture (480 x 320), this 3.
+			 */
+			if (stage_size < (size_t)sy * h) {
+				free(stage);
+				stage_size = (size_t)sy * h;
+				stage = malloc(stage_size);
+			}
+			if (stage) {
+				memcpy(stage, GST_VIDEO_FRAME_PLANE_DATA(&f, 0), (size_t)sy * h);
+				turn8(dumb[d].map, dumb[d].pitch, stage, sy, w, h, r);
+				memcpy(stage, GST_VIDEO_FRAME_PLANE_DATA(&f, 1), (size_t)sc * h / 2);
+				turn16(dumb[d].map + dumb[d].pitch * w, dumb[d].pitch, stage, sc,
+				       w / 2, h / 2, r);
+			}
+			gst_video_frame_unmap(&f);
+			fb = dumb[d].fb;
+			dumb_cur ^= 1;
+		}
+		pw = h;
+		ph = w;
+	} else {
+		fb = import_fb(b, &vi);
+		if (!fb) {
+			/* not a dma-buf: copy it into one of ours */
+			GstVideoFrame f;
+
+			if (dumb_get(dumb_cur, w, h) && gst_video_frame_map(&f, &vi, b, GST_MAP_READ)) {
+				int d = dumb_cur, p, y;
+
+				for (p = 0; p < 2; p++)
+					for (y = 0; y < (p ? h / 2 : h); y++)
+						memcpy(dumb[d].map + (p ? dumb[d].pitch * h : 0) +
+						       y * dumb[d].pitch,
+						       (uint8_t *)GST_VIDEO_FRAME_PLANE_DATA(&f, p) +
+						       y * GST_VIDEO_FRAME_PLANE_STRIDE(&f, p), w);
+				gst_video_frame_unmap(&f);
+				fb = dumb[d].fb;
+				dumb_cur ^= 1;
+			}
+		}
+		pw = w;
+		ph = h;
+	}
+	if (!fb) {
+		gst_sample_unref(s);
+		g_mutex_unlock(&show_mx);
+		return;
+	}
+	/* as large as fits, centred (square pixels) */
+	if ((int64_t)pw * scr_h > (int64_t)ph * scr_w) {
+		dw = scr_w;
+		dh = (int)((int64_t)ph * scr_w / pw) & ~1;
+	} else {
+		dh = scr_h;
+		dw = (int)((int64_t)pw * scr_h / ph) & ~1;
+	}
+	if (drmModeSetPlane(drm, plane_id, crtc_id, fb, 0, (scr_w - dw) / 2, (scr_h - dh) / 2,
+			    dw, dh, 0, 0, (uint32_t)pw << 16, (uint32_t)ph << 16))
+		fprintf(stderr, "n72-player: set plane: %s\n", strerror(errno));
+	/* the update has been taken: the picture before is free */
+	if (shown && shown != s)
+		gst_sample_unref(shown);
+	else if (shown == s)
+		gst_sample_unref(s);	/* (the ref taken for a re-show) */
+	shown = s;
+	g_mutex_unlock(&show_mx);
+}
+
+static GstFlowReturn on_sample(GstAppSink *sink, gpointer ud)
+{
+	GstSample *s = gst_app_sink_pull_sample(sink);
+
+	(void)ud;
+	if (s)
+		show(s);
+	return GST_FLOW_OK;
+}
+
+static GstFlowReturn on_preroll(GstAppSink *sink, gpointer ud)
+{
+	GstSample *s = gst_app_sink_pull_preroll(sink);
+
+	(void)ud;
+	if (s)
+		show(s);
+	return GST_FLOW_OK;
+}
+
+/* ------------------------------------------------------------ control */
+
+static int sock = -1;
+
+static gint64 pos_ms(gboolean dur)
+{
+	gint64 v = -1;
+
+	if (dur ? !gst_element_query_duration(pipe_, GST_FORMAT_TIME, &v)
+		: !gst_element_query_position(pipe_, GST_FORMAT_TIME, &v))
+		return -1;
+	return v / GST_MSECOND;
+}
+
+static gboolean is_playing(void)
+{
+	GstState st, pend;
+
+	gst_element_get_state(pipe_, &st, &pend, 0);
+	return pend == GST_STATE_PLAYING || (pend == GST_STATE_VOID_PENDING && st == GST_STATE_PLAYING);
+}
+
+static void seek_to(gint64 ms)
+{
+	gint64 d = pos_ms(TRUE);
+
+	if (ms < 0)
+		ms = 0;
+	if (d > 0 && ms > d - 500)
+		ms = d - 500;
+	ended = FALSE;
+	gst_element_seek_simple(pipe_, GST_FORMAT_TIME,
+				GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT | GST_SEEK_FLAG_SNAP_NEAREST,
+				ms * GST_MSECOND);
+}
+
+static void set_playing(gboolean on)
+{
+	if (on && ended) {
+		ended = FALSE;
+		seek_to(0);
+	}
+	gst_element_set_state(pipe_, on ? GST_STATE_PLAYING : GST_STATE_PAUSED);
+}
+
+static gboolean on_sock(gint fd, GIOCondition c, gpointer ud)
+{
+	struct sockaddr_un from;
+	socklen_t fl = sizeof(from);
+	char buf[256], out[256];
+	ssize_t n;
+
+	(void)c;
+	(void)ud;
+	while ((n = recvfrom(fd, buf, sizeof(buf) - 1, MSG_DONTWAIT,
+			     (struct sockaddr *)&from, &fl)) > 0) {
+		buf[n] = 0;
+		if (!strncmp(buf, "status", 6)) {
+			int k = snprintf(out, sizeof(out), "%s %lld %lld %d\n%s",
+					 ended ? "ended" : is_playing() ? "playing" : "paused",
+					 (long long)pos_ms(FALSE), (long long)pos_ms(TRUE), rot, title);
+
+			sendto(fd, out, k, MSG_DONTWAIT, (struct sockaddr *)&from, fl);
+		} else if (!strcmp(buf, "play")) {
+			set_playing(TRUE);
+		} else if (!strcmp(buf, "pause")) {
+			set_playing(FALSE);
+		} else if (!strcmp(buf, "toggle")) {
+			set_playing(ended || !is_playing());
+		} else if (!strncmp(buf, "seek ", 5)) {
+			seek_to(atoll(buf + 5));
+		} else if (!strncmp(buf, "skip ", 5)) {
+			gint64 p = pos_ms(FALSE);
+
+			if (p >= 0)
+				seek_to(p + atoll(buf + 5));
+		} else if (!strncmp(buf, "rot ", 4)) {
+			int r = atoi(buf + 4);
+
+			if (r == 0 || r == 90 || r == 270) {
+				rot = r;
+				show(NULL);
+			}
+		} else if (!strcmp(buf, "quit")) {
+			g_main_loop_quit(loop);
+		}
+		fl = sizeof(from);
+	}
+	return G_SOURCE_CONTINUE;
+}
+
+static bool sock_open(void)
+{
+	struct sockaddr_un a = { .sun_family = AF_UNIX };
+	socklen_t l = offsetof(struct sockaddr_un, sun_path) + 1 + strlen(SOCK_NAME);
+
+	memcpy(a.sun_path + 1, SOCK_NAME, strlen(SOCK_NAME));
+	sock = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (sock < 0 || bind(sock, (struct sockaddr *)&a, l)) {
+		fprintf(stderr, "n72-player: control socket: %s\n", strerror(errno));
+		return false;
+	}
+	g_unix_fd_add(sock, G_IO_IN, on_sock, NULL);
+	return true;
+}
+
+static gboolean on_bus(GstBus *bus, GstMessage *m, gpointer ud)
+{
+	(void)bus;
+	(void)ud;
+	switch (GST_MESSAGE_TYPE(m)) {
+	case GST_MESSAGE_EOS:
+		/* at the end: back where it was started from */
+		ended = TRUE;
+		g_main_loop_quit(loop);
+		break;
+	case GST_MESSAGE_ERROR: {
+		GError *e = NULL;
+		gchar *dbg = NULL;
+
+		gst_message_parse_error(m, &e, &dbg);
+		fprintf(stderr, "n72-player: %s (%s)\n", e ? e->message : "error", dbg ? dbg : "");
+		g_clear_error(&e);
+		g_free(dbg);
+		g_main_loop_quit(loop);
+		break;
+	}
+	default:
+		break;
+	}
+	return TRUE;
+}
+
+static gboolean on_term(gpointer ud)
+{
+	(void)ud;
+	g_main_loop_quit(loop);
+	return G_SOURCE_REMOVE;
+}
+
+/* A real URI as it is; a file name made into one. */
+static gchar *to_uri(const char *a)
+{
+	gchar *u;
+
+	if (gst_uri_is_valid(a) && strstr(a, "://"))
+		return g_strdup(a);
+	u = gst_filename_to_uri(a, NULL);
+	return u ? u : g_strdup(a);
+}
+
+static GstElement *vsink, *abin;
+static gboolean want_video_audio;	/* sound from the video's URI too */
+
+/*
+ * A decoded stream from one of the uridecodebins: pictures to the appsink,
+ * sound to the audio branch (from the --audio URI, else the main one).
+ */
+static void on_pad(GstElement *dec, GstPad *pad, gpointer ud)
+{
+	gboolean is_audio_src = GPOINTER_TO_INT(ud);
+	GstCaps *c = gst_pad_get_current_caps(pad);
+	const gchar *name;
+	GstPad *sinkpad = NULL;
+
+	(void)dec;
+	if (!c)
+		c = gst_pad_query_caps(pad, NULL);
+	name = gst_structure_get_name(gst_caps_get_structure(c, 0));
+	if (g_str_has_prefix(name, "video/") && !is_audio_src)
+		sinkpad = gst_element_get_static_pad(vsink, "sink");
+	else if (g_str_has_prefix(name, "audio/") && (is_audio_src || want_video_audio))
+		sinkpad = gst_element_get_static_pad(abin, "sink");
+	if (sinkpad && !gst_pad_is_linked(sinkpad) &&
+	    gst_pad_link(pad, sinkpad) != GST_PAD_LINK_OK)
+		fprintf(stderr, "n72-player: cannot use %s\n", name);
+	if (sinkpad)
+		gst_object_unref(sinkpad);
+	gst_caps_unref(c);
+}
+
+/* audioconvert ! audioresample ! autoaudiosink (ALSA's default) */
+static GstElement *audio_branch(void)
+{
+	GstElement *b = gst_bin_new("audio"), *cv, *rs, *sk;
+	GstPad *p;
+
+	cv = gst_element_factory_make("audioconvert", NULL);
+	rs = gst_element_factory_make("audioresample", NULL);
+	sk = gst_element_factory_make("autoaudiosink", NULL);
+	if (!sk)
+		sk = gst_element_factory_make("alsasink", NULL);
+	if (!cv || !rs || !sk)
+		return NULL;
+	gst_bin_add_many(GST_BIN(b), cv, rs, sk, NULL);
+	gst_element_link_many(cv, rs, sk, NULL);
+	p = gst_element_get_static_pad(cv, "sink");
+	gst_element_add_pad(b, gst_ghost_pad_new("sink", p));
+	gst_object_unref(p);
+	return b;
+}
+
+static int ndecoders, ndecoders_done;
+
+/* A sink nothing feeds would hold the pipeline back from playing (it
+ * waits for its first buffer): once every decoder has all its streams,
+ * the unused ones go (no video in a sound file, no sound in a clip). */
+static gboolean drop_unused(gpointer ud)
+{
+	GstElement *sk[2] = { vsink, abin };
+	int i;
+
+	(void)ud;
+	for (i = 0; i < 2; i++) {
+		GstPad *p = gst_element_get_static_pad(sk[i], "sink");
+		gboolean linked = gst_pad_is_linked(p);
+
+		gst_object_unref(p);
+		if (linked)
+			continue;
+		gst_element_set_locked_state(sk[i], TRUE);
+		gst_element_set_state(sk[i], GST_STATE_NULL);
+		gst_bin_remove(GST_BIN(pipe_), sk[i]);
+	}
+	return G_SOURCE_REMOVE;
+}
+
+static void on_no_more_pads(GstElement *dec, gpointer ud)
+{
+	(void)dec;
+	(void)ud;
+	if (++ndecoders_done == ndecoders)
+		g_idle_add(drop_unused, NULL);	/* (from the main loop) */
+}
+
+static GstElement *decoder_for(const char *uri, gboolean is_audio_src)
+{
+	GstElement *d = gst_element_factory_make("uridecodebin", NULL);
+
+	if (!d)
+		return NULL;
+	g_object_set(d, "uri", uri, NULL);
+	g_signal_connect(d, "pad-added", G_CALLBACK(on_pad), GINT_TO_POINTER(is_audio_src));
+	g_signal_connect(d, "no-more-pads", G_CALLBACK(on_no_more_pads), NULL);
+	ndecoders++;
+	return d;
+}
+
+/* n72-player --ctl CMD: send CMD to the running player; print its answer. */
+static int ctl(const char *cmd)
+{
+	struct sockaddr_un a = { .sun_family = AF_UNIX }, me = { .sun_family = AF_UNIX };
+	socklen_t l = offsetof(struct sockaddr_un, sun_path) + 1 + strlen(SOCK_NAME);
+	struct timeval tv = { 1, 0 };
+	char buf[512];
+	ssize_t n;
+	int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+
+	memcpy(a.sun_path + 1, SOCK_NAME, strlen(SOCK_NAME));
+	if (fd < 0 || bind(fd, (struct sockaddr *)&me, sizeof(sa_family_t)) ||
+	    sendto(fd, cmd, strlen(cmd), 0, (struct sockaddr *)&a, l) < 0) {
+		fprintf(stderr, "n72-player: no player running\n");
+		return 1;
+	}
+	if (strncmp(cmd, "status", 6))
+		return 0;
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	n = recv(fd, buf, sizeof(buf) - 1, 0);
+	if (n <= 0)
+		return 1;
+	buf[n] = 0;
+	printf("%s\n", buf);
+	return 0;
+}
+
+static void usage(void)
+{
+	fprintf(stderr, "usage: n72-player [--audio URI] [--title TITLE] FILE|URI\n"
+			"       n72-player --ctl 'status|play|pause|toggle|seek MS|skip MS|rot R|quit'\n");
+}
+
+int main(int argc, char **argv)
+{
+	GstCaps *caps;
+	GstAppSinkCallbacks cb = { 0 };
+	const char *e = getenv("N72_PLAYER_ROT");
+	const char *audio = NULL, *ttl = NULL, *main_arg = NULL;
+	gchar *uri;
+	int i;
+
+	if (argc == 3 && !strcmp(argv[1], "--ctl"))
+		return ctl(argv[2]);
+	gst_init(&argc, &argv);
+	for (i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--audio") && i + 1 < argc)
+			audio = argv[++i];
+		else if (!strcmp(argv[i], "--title") && i + 1 < argc)
+			ttl = argv[++i];
+		else if (argv[i][0] == '-' && argv[i][1] == '-') {
+			usage();
+			return 2;
+		} else
+			main_arg = argv[i];
+	}
+	if (!main_arg) {
+		usage();
+		return 2;
+	}
+	if (e && (atoi(e) == 90 || atoi(e) == 270))
+		rot = atoi(e);
+	if (ttl) {
+		snprintf(title, sizeof(title), "%s", ttl);
+	} else {
+		const char *base = strrchr(main_arg, '/');
+		char *dot;
+
+		snprintf(title, sizeof(title), "%s", base ? base + 1 : main_arg);
+		dot = strrchr(title, '.');
+		if (dot && dot != title)
+			*dot = 0;
+	}
+	if (!drm_open())
+		return 1;
+	loop = g_main_loop_new(NULL, FALSE);
+	sock_open();
+
+	/*
+	 * One pipeline, one clock: a uridecodebin for the file or URI (its
+	 * pictures, and its sound unless --audio gives another stream) and
+	 * one for --audio; seeking and pausing the pipeline moves both.
+	 */
+	pipe_ = gst_pipeline_new("n72-player");
+	vsink = gst_element_factory_make("appsink", NULL);
+	abin = audio_branch();
+	if (!pipe_ || !vsink || !abin) {
+		fprintf(stderr, "n72-player: missing GStreamer elements\n");
+		return 1;
+	}
+	caps = gst_caps_from_string("video/x-raw,format=NV12");
+	g_object_set(vsink, "caps", caps, "sync", TRUE, "max-buffers", 1,
+		     "enable-last-sample", FALSE, "qos", TRUE, NULL);
+	gst_caps_unref(caps);
+	cb.new_sample = on_sample;
+	cb.new_preroll = on_preroll;
+	gst_app_sink_set_callbacks(GST_APP_SINK(vsink), &cb, NULL, NULL);
+	gst_bin_add_many(GST_BIN(pipe_), vsink, abin, NULL);
+
+	want_video_audio = audio == NULL;
+	uri = to_uri(main_arg);
+	{
+		GstElement *d = decoder_for(uri, FALSE);
+
+		if (!d)
+			return 1;
+		gst_bin_add(GST_BIN(pipe_), d);
+	}
+	g_free(uri);
+	if (audio) {
+		GstElement *d;
+
+		uri = to_uri(audio);
+		d = decoder_for(uri, TRUE);
+		g_free(uri);
+		if (!d)
+			return 1;
+		gst_bin_add(GST_BIN(pipe_), d);
+	}
+	gst_bus_add_watch(gst_element_get_bus(pipe_), on_bus, NULL);
+	g_unix_signal_add(SIGTERM, on_term, NULL);
+	g_unix_signal_add(SIGINT, on_term, NULL);
+
+	if (gst_element_set_state(pipe_, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
+		fprintf(stderr, "n72-player: cannot play %s\n", main_arg);
+		return 1;
+	}
+	g_main_loop_run(loop);
+
+	gst_element_set_state(pipe_, GST_STATE_NULL);
+	drmModeSetPlane(drm, plane_id, crtc_id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+	g_mutex_lock(&show_mx);
+	if (shown)
+		gst_sample_unref(shown);
+	shown = NULL;
+	g_mutex_unlock(&show_mx);
+	imports_clear();
+	dumb_free(0);
+	dumb_free(1);
+	gst_object_unref(pipe_);
+	return 0;
+}
