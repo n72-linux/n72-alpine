@@ -1,0 +1,37 @@
+#!/sbin/openrc-run
+# USB gadget networking: usb0 at 192.168.7.2 (the Mac is 192.168.7.1), and a
+# root shell over telnet on that address only, as the rescue way in. The
+# gadget can appear late (slow probes elsewhere), so this keeps trying in
+# the background instead of holding up the boot.
+description="USB networking (usb0, 192.168.7.2) and rescue telnet"
+
+: ${usbnet_addr:=192.168.7.2}
+: ${usbnet_telnet:=yes}
+pidfile=/run/n72-usbnet.pid
+
+depend() {
+	need localmount
+	after bootmisc
+	provide net
+}
+
+start() {
+	ebegin "Starting USB networking"
+	start-stop-daemon --start --background --make-pidfile --pidfile "$pidfile" \
+		--exec /bin/sh -- -c '
+		while ! ip addr replace '"$usbnet_addr"'/24 dev usb0 2>/dev/null || ! ip link set usb0 up 2>/dev/null; do
+			sleep 1
+		done
+		echo "usb0 up at '"$usbnet_addr"' (host: 192.168.7.1)" > /dev/kmsg
+		if [ "'"$usbnet_telnet"'" = yes ]; then
+			exec telnetd -F -b '"$usbnet_addr"' -l /bin/sh
+		fi
+		exec sleep 2147483647'
+	eend $?
+}
+
+stop() {
+	ebegin "Stopping USB networking"
+	start-stop-daemon --stop --pidfile "$pidfile"
+	eend $?
+}

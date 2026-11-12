@@ -1,0 +1,28 @@
+#!/sbin/openrc-run
+# Passwordless root telnet shell on usb0 (192.168.7.2) for rescue access
+# when n72-debug is installed.
+description="Rescue telnet shell on usb0 (192.168.7.2)"
+
+: ${usbnet_addr:=192.168.7.2}
+pidfile=/run/n72-telnet.pid
+
+depend() {
+	after n72-usbnet
+}
+
+start() {
+	ebegin "Starting rescue telnet on $usbnet_addr"
+	start-stop-daemon --start --background --make-pidfile --pidfile "$pidfile" \
+		--exec /bin/sh -- -c '
+		while ! ip addr show usb0 2>/dev/null | grep -q "inet "; do
+			sleep 1
+		done
+		exec telnetd -F -b '"$usbnet_addr"' -l /bin/sh'
+	eend $?
+}
+
+stop() {
+	ebegin "Stopping rescue telnet"
+	start-stop-daemon --stop --pidfile "$pidfile"
+	eend $?
+}

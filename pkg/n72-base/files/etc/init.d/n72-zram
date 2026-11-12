@@ -1,0 +1,27 @@
+#!/sbin/openrc-run
+# Compressed swap in RAM (zram, LZ4), used before the page cache is squeezed.
+description="zram swap"
+
+: ${zram_size:=48M}
+
+depend() {
+	after localmount
+	before n72-ui
+}
+
+start() {
+	[ -e /sys/block/zram0 ] || return 0
+	ebegin "Starting zram swap ($zram_size)"
+	grep -q lz4 /sys/block/zram0/comp_algorithm 2>/dev/null && echo lz4 > /sys/block/zram0/comp_algorithm
+	echo "$zram_size" > /sys/block/zram0/disksize && mkswap /dev/zram0 >/dev/null &&
+		swapon -p 100 /dev/zram0 && echo 100 > /proc/sys/vm/swappiness
+	eend $?
+}
+
+stop() {
+	[ -e /sys/block/zram0 ] || return 0
+	ebegin "Stopping zram swap"
+	swapoff /dev/zram0 2>/dev/null
+	echo 1 > /sys/block/zram0/reset
+	eend 0
+}

@@ -1,0 +1,21 @@
+#!/bin/sh
+# n72-kexec [host:port]: boot zImage-n72, s5l8720-n72.dtb and
+# initramfs-n72.cpio.gz served over HTTP by the host (default 192.168.7.1:8000).
+H=${1:-192.168.7.1:8000}
+cd /tmp || exit 1
+rm -f k.zImage k.dtb k.cpio.gz
+for f in zImage-n72:k.zImage s5l8720-n72.dtb:k.dtb initramfs-n72.cpio.gz:k.cpio.gz; do
+	wget -q "http://$H/${f%%:*}" -O "${f##*:}" || { echo "n72-kexec: failed to fetch ${f%%:*}"; exit 1; }
+done
+kexec -l k.zImage --dtb=k.dtb --initrd=k.cpio.gz --command-line="$(cat /proc/cmdline)" || exit 1
+echo "n72-kexec: booting new kernel"
+# kexec -e skips the shutdown: stop the UI, sync, leave the root clean if
+# nothing holds it open for writing (ext4's journal covers the rest).
+rc-service -q n72-ui stop 2>/dev/null
+# the next kernel expects a running display (the launcher may have left it off)
+P=/sys/devices/platform/soc/38900000.lcd/panel_power
+[ -w $P ] && echo 1 > $P
+sync
+grep -q '^/dev/nandlinux / ' /proc/mounts && mount -o remount,ro / 2>/dev/null
+sync
+kexec -e

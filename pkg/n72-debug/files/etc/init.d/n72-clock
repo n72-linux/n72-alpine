@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+# Set the clock from the Mac's HTTP server (n72-kexec's, 192.168.7.1:8000)
+# when it answers, and keep it in the PMU's RTC. chrony takes over whenever
+# Wi-Fi has a route to NTP servers; this covers the USB-only case.
+description="Clock from the USB host's HTTP Date (fallback for NTP)"
+
+depend() {
+	after n72-usbnet
+}
+
+start() {
+	ebegin "Setting the clock from the USB host"
+	(
+		n=0
+		while ! ip addr show usb0 2>/dev/null | grep -q 'inet ' && [ $n -lt 30 ]; do sleep 1; n=$((n+1)); done
+		d=$(wget -S -T 3 -O /dev/null http://192.168.7.1:8000/ 2>&1 | sed -n 's/^ *Date: //p')
+		[ -n "$d" ] && date -u -D '%a, %d %b %Y %H:%M:%S GMT' -s "$d" >/dev/null &&
+			hwclock -u -w 2>/dev/null
+	) </dev/null >/dev/null 2>&1 &
+	eend 0
+}

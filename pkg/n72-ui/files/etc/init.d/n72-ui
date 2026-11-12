@@ -1,0 +1,23 @@
+#!/sbin/openrc-run
+# The touch UI (launcher on display layer 1). Not with "noui" on the kernel
+# command line. Its log is /tmp/n72-ui.log, in RAM.
+description="n72-ui touch launcher"
+
+command=/usr/bin/n72-ui
+command_background=yes
+pidfile=/run/n72-ui.pid
+output_log=/tmp/n72-ui.log
+error_log=/tmp/n72-ui.log
+
+depend() {
+	after localmount n72-zram bluetooth
+}
+
+start_pre() {
+	if grep -qw noui /proc/cmdline; then
+		eerror "noui on the kernel command line"
+		return 1
+	fi
+	[ -f /etc/TZ ] && export TZ="$(cat /etc/TZ)"
+	return 0
+}

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Register qemu-arm for 32-bit ARM programs in the Docker VM's kernel, so
+# apk can run armhf package scripts in a root it builds. Needs
+# `docker run --privileged`; lasts until the Docker VM restarts. The F flag
+# loads the interpreter now, so it works inside chroots too.
+set -e
+mountpoint -q /proc/sys/fs/binfmt_misc || mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+[ -e /proc/sys/fs/binfmt_misc/qemu-arm ] && { echo "qemu-arm already registered"; exit 0; }
+echo ':qemu-arm:M::\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/bin/qemu-arm:F' \
+	> /proc/sys/fs/binfmt_misc/register
+echo "qemu-arm registered"
