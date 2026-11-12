@@ -679,6 +679,34 @@ static bool sock_open(void)
 
 static void route_read(char *addr, size_t n);
 static void route_apply(const char *addr);
+static void route_apply_dev(const char *dev, const char *addr);
+
+static gint64 recover_until, recover_first;
+static int recover_n;
+static gint64 last_pos = -1;		/* the last position known (ms) */
+
+/* twice a second: where the stream is, for a restart after an error */
+static gboolean pos_track(gpointer ud)
+{
+	gint64 p = pos_ms(FALSE);
+
+	(void)ud;
+	if (p >= 0 && g_get_monotonic_time() >= recover_until)
+		last_pos = p;
+	return G_SOURCE_CONTINUE;
+}
+
+static gboolean recover_audio(gpointer ud)
+{
+	(void)ud;
+	/* the built-in card cannot go away: there, whatever the route says
+	 * (n72-audio-route follows a moment later; route_poll then agrees) */
+	route_apply_dev("plug:n72dmix", "");
+	gst_element_set_state(pipe_, GST_STATE_PAUSED);
+	if (last_pos >= 0)
+		seek_to(last_pos);	/* (a flushing seek: the stopped demuxers start again) */
+	return G_SOURCE_REMOVE;		/* (paused there: play goes on) */
+}
 
 static gboolean on_bus(GstBus *bus, GstMessage *m, gpointer ud)
 {
@@ -693,32 +721,30 @@ static gboolean on_bus(GstBus *bus, GstMessage *m, gpointer ud)
 	case GST_MESSAGE_ERROR: {
 		GError *e = NULL;
 		gchar *dbg = NULL;
-		static gint64 sink_errs_t;
-		static int sink_errs;
-
 		/*
 		 * The sound output went away under the sink (a Bluetooth
-		 * speaker switched off before n72-audio-route has said so):
-		 * the sink again on the output there is now, and the stream
-		 * restarted where it was (the error stopped it); three in ten
-		 * seconds and the player gives up as for any error.
+		 * speaker switched off): the error stops the stream, and the
+		 * demuxers post their own after it. All of it is one event:
+		 * from the first, for a few seconds, errors are not fatal; the
+		 * sink is reopened on the built-in output and the stream
+		 * restarted where it was (recover_audio, from the main loop).
+		 * Three such events in thirty seconds end the player.
 		 */
-		if (asink && (GST_MESSAGE_SRC(m) == GST_OBJECT(asink) ||
-			      gst_object_has_as_ancestor(GST_MESSAGE_SRC(m), GST_OBJECT(asink)))) {
-			gint64 now = g_get_monotonic_time(), p = pos_ms(FALSE);
-			char addr[32];
+		if ((asink && (GST_MESSAGE_SRC(m) == GST_OBJECT(asink) ||
+			       gst_object_has_as_ancestor(GST_MESSAGE_SRC(m), GST_OBJECT(asink)))) ||
+		    g_get_monotonic_time() < recover_until) {
+			gint64 now = g_get_monotonic_time();
 
-			if (now - sink_errs_t > 10 * G_USEC_PER_SEC) {
-				sink_errs_t = now;
-				sink_errs = 0;
+			if (now < recover_until)
+				break;		/* (the same event) */
+			if (now - recover_first > 30 * G_USEC_PER_SEC) {
+				recover_first = now;
+				recover_n = 0;
 			}
-			if (++sink_errs <= 3) {
-				fprintf(stderr, "n72-player: the sound output failed: again on the current one\n");
-				g_usleep(300000);	/* (n72-audio-route catching up) */
-				route_read(addr, sizeof(addr));
-				route_apply(addr);
-				if (p >= 0)
-					seek_to(p);
+			if (++recover_n <= 3) {
+				fprintf(stderr, "n72-player: the sound output failed: to the built-in one\n");
+				recover_until = now + 3 * G_USEC_PER_SEC;
+				g_idle_add(recover_audio, NULL);
 				break;
 			}
 		}
@@ -796,17 +822,25 @@ static void route_read(char *addr, size_t n)
 static void route_apply(const char *addr)
 {
 	char dev[96];
+
+	if (addr[0])
+		snprintf(dev, sizeof(dev), "bluealsa:DEV=%s,PROFILE=a2dp", addr);
+	else
+		snprintf(dev, sizeof(dev), "plug:n72dmix");	/* (not "default": cached) */
+	route_apply_dev(dev, addr);
+}
+
+static void route_apply_dev(const char *dev, const char *addr)
+{
 	gboolean playing;
 
 	if (!asink || !GST_OBJECT_PARENT(asink))
 		return;
 	snprintf(route_addr, sizeof(route_addr), "%s", addr);
-	if (addr[0])
-		snprintf(dev, sizeof(dev), "bluealsa:DEV=%s,PROFILE=a2dp", addr);
-	else
-		snprintf(dev, sizeof(dev), "plug:n72dmix");	/* (not "default": cached) */
 	fprintf(stderr, "n72-player: sound to %s\n", dev);
-	playing = is_playing() && !ended;
+	/* the output changed under the listener (a speaker came or went):
+	 * paused there, as a phone does; play goes on on the new one */
+	playing = FALSE;
 	gst_element_set_state(pipe_, GST_STATE_PAUSED);
 	gst_element_set_locked_state(asink, TRUE);
 	gst_element_set_state(asink, GST_STATE_NULL);
@@ -823,7 +857,9 @@ static gboolean route_poll(gpointer ud)
 
 	(void)ud;
 	route_read(addr, sizeof(addr));
-	if (strcmp(addr, route_addr))
+	/* (not while a failed output is being replaced: the route file may
+	 * still name the speaker that just went away) */
+	if (strcmp(addr, route_addr) && g_get_monotonic_time() >= recover_until)
 		route_apply(addr);
 	return G_SOURCE_CONTINUE;
 }
@@ -1125,6 +1161,7 @@ int main(int argc, char **argv)
 	gst_bus_set_sync_handler(gst_element_get_bus(pipe_), on_sync, NULL, NULL);
 	route_read(route_addr, sizeof(route_addr));	/* (what "default" is now) */
 	g_timeout_add_seconds(1, route_poll, NULL);
+	g_timeout_add(500, pos_track, NULL);
 	g_unix_signal_add(SIGTERM, on_term, NULL);
 	g_unix_signal_add(SIGINT, on_term, NULL);
 
