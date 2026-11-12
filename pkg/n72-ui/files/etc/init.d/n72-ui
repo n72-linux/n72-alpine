@@ -4,8 +4,11 @@
 description="n72-ui touch launcher"
 
 command=/usr/bin/n72-ui
-command_background=yes
-pidfile=/run/n72-ui.pid
+# restarted if it dies (its crash report stays in the log)
+supervisor=supervise-daemon
+respawn_delay=2
+respawn_max=10
+respawn_period=600
 output_log=/tmp/n72-ui.log
 error_log=/tmp/n72-ui.log
 

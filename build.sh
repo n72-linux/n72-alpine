@@ -210,8 +210,9 @@ configure_root() {
 	rc_add default n72-usbnet dropbear n72-wifi n72-clock chronyd dbus bluetooth n72-ui local
 	rc_add shutdown killprocs savecache mount-ro
 	sed -i 's/^#\?clock=.*/clock="UTC"/' "$R/etc/conf.d/hwclock"
-	# the system log in a RAM ring (logread), not on the flash
-	echo 'SYSLOGD_OPTS="-t -C256"' > "$R/etc/conf.d/syslog"
+	# the system log in RAM (/tmp), not on the flash; a logread ring (-C)
+	# would need SysV IPC, which the kernel does not have
+	echo 'SYSLOGD_OPTS="-t -O /tmp/messages -s 256 -b 1"' > "$R/etc/conf.d/syslog"
 	# no NTP wait at boot; chrony steps the clock once a server answers
 	sed -i 's/^rtcsync/#rtcsync/' "$R/etc/chrony/chrony.conf"
 	# OpenRC: no parallel start (one core), no cgroups (kernel has none)

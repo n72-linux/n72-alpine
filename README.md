@@ -35,3 +35,19 @@ and `switch_root`s to its `/sbin/init` (busybox init -> OpenRC). `ramroot` on
 the kernel command line, no image, or a failure keeps the RAM root: a rescue
 system with telnet and SSH on usb0 (192.168.7.2) and nothing else, from
 which `n72-img install` can rewrite linux.img.
+
+## Device-tested (2026-11-12)
+
+Installed from the rescue system (`n72-img install -f`, 66 MiB in 26 s) and
+booted with `n72-alpine.itb` (the Alpine-built kernel). Works on Alpine:
+OpenRC boot to the launcher, usb0 + SSH, Wi-Fi join/DHCP and `n72-wifi
+off/on`, ALSA (CS42L58 card and mixer), BlueZ, DRM/V4L2 nodes, H.264 hardware
+decoding (`n72h264 v4l2`, 150 pictures, 0 errors), zram, `apk add` over
+Wi-Fi.
+
+Open: n72-ui died once at the first boot inside musl's free()
+(`lv_label_set_text` from `home_update`; mallocng traps on a corrupt chunk
+header, glibc did not). Not reproduced since: manual runs, OpenRC starts,
+clock jumps, a kexec reboot. It now runs under supervise-daemon (restarted
+if it dies). Kernel has no SysV IPC, so syslog writes /tmp/messages instead
+of a logread ring.
