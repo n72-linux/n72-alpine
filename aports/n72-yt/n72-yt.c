@@ -9,7 +9,8 @@
  *   n72-yt search QUERY            first page of videos
  *   n72-yt more TOKEN              the next page (token from a C line)
  *   n72-yt video ID [-q 240|360] [-a]
- *                                  details and stream addresses
+ *                                  details and stream addresses (-a: sound
+ *                                  only)
  *   n72-yt thumbs W H ID...        thumbnails as raw RGB565, W x H, in
  *                                  $N72_YT_CACHE (default /tmp/n72-yt)
  *
@@ -33,6 +34,11 @@
  * a byte range with 384 kB and then stalls; with one, at full speed, so
  * the addresses carry &range=0-END (a later Range header still wins).
  *
+ * Every request carries a visitor id (visitorData, from the visitor_id
+ * endpoint, kept in the cache for a day): without one the player answers
+ * "Sign in to confirm you're not a bot" for many videos (yt-dlp gets one
+ * from the watch page).
+ *
  * Titles are folded to ASCII (accents dropped, emoji removed) because
  * n72-ui's fonts are ASCII; N72_YT_UTF8=1 keeps them as they are.
  */
@@ -45,6 +51,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <curl/curl.h>
@@ -66,6 +73,7 @@
 #define DEC_MAX_H	576
 
 static int utf8_out;
+static char visitor[256];	/* visitorData: sent with every request once known */
 static const char *hl = "en", *gl = "US";
 
 /* ------------------------------------------------------------ output */
@@ -415,7 +423,7 @@ static cJSON *innertube(const char *endpoint, const char *name, const char *id,
 {
 	struct curl_slist *h = NULL;
 	struct buf b = { 0 };
-	char url[256], hdr[128], *json;
+	char url[256], hdr[320], *json;
 	long code = 0;
 	CURLcode r;
 	cJSON *ans;
@@ -430,6 +438,10 @@ static cJSON *innertube(const char *endpoint, const char *name, const char *id,
 	h = curl_slist_append(h, hdr);
 	snprintf(hdr, sizeof(hdr), "X-YouTube-Client-Version: %s", ver);
 	h = curl_slist_append(h, hdr);
+	if (visitor[0]) {
+		snprintf(hdr, sizeof(hdr), "X-Goog-Visitor-Id: %s", visitor);
+		h = curl_slist_append(h, hdr);
+	}
 	curl_easy_setopt(c, CURLOPT_HTTPHEADER, h);
 	curl_easy_setopt(c, CURLOPT_POSTFIELDS, json);
 	r = curl_easy_perform(c);
@@ -467,7 +479,50 @@ static cJSON *context(const char *name, const char *ver, bool vos)
 	}
 	cJSON_AddStringToObject(cl, "hl", hl);
 	cJSON_AddStringToObject(cl, "gl", gl);
+	if (visitor[0])
+		cJSON_AddStringToObject(cl, "visitorData", visitor);
 	return body;
+}
+
+static const char *cache_dir(void);
+static const char *str(cJSON *o, const char *path);
+
+/*
+ * The visitor id: the cached one if under a day old, else a new one from
+ * YouTube (@fresh: a new one regardless, after a bot check).
+ */
+static void visitor_get(bool fresh)
+{
+	char path[256];
+	struct stat st;
+	cJSON *body, *ans;
+	const char *v;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "%s/visitor", cache_dir());
+	if (!fresh && !stat(path, &st) && time(NULL) - st.st_mtime < 24 * 3600 &&
+	    (f = fopen(path, "r"))) {
+		if (fgets(visitor, sizeof(visitor), f))
+			visitor[strcspn(visitor, "\r\n")] = 0;
+		fclose(f);
+		if (visitor[0])
+			return;
+	}
+	visitor[0] = 0;
+	body = context(MWEB_NAME, MWEB_VER, false);
+	ans = innertube("visitor_id", MWEB_NAME, "2", MWEB_VER, MWEB_UA, body);
+	cJSON_Delete(body);
+	v = str(ans, "responseContext.visitorData");
+	if (v && strlen(v) < sizeof(visitor) && !strpbrk(v, "\r\n\t\"")) {
+		snprintf(visitor, sizeof(visitor), "%s", v);
+		mkdir(cache_dir(), 0755);
+		f = fopen(path, "w");
+		if (f) {
+			fprintf(f, "%s\n", visitor);
+			fclose(f);
+		}
+	}
+	cJSON_Delete(ans);
 }
 
 /* ------------------------------------------------------------ JSON */
@@ -584,7 +639,10 @@ static void token(cJSON *c)
 
 static int cmd_search(const char *query, const char *more)
 {
-	cJSON *body = context(MWEB_NAME, MWEB_VER, false), *ans;
+	cJSON *body, *ans;
+
+	visitor_get(false);
+	body = context(MWEB_NAME, MWEB_VER, false);
 
 	if (more) {
 		cJSON_AddStringToObject(body, "continuation", more);
@@ -615,7 +673,7 @@ static int sz16(int v)
 
 static int cmd_video(const char *id, int q, bool audio_only)
 {
-	cJSON *body = context(VOS_NAME, VOS_VER, true), *ans, *f;
+	cJSON *body, *ans = NULL, *f;
 	cJSON *best_v = NULL, *best_a = NULL;
 	const char *st, *why, *hls;
 	int best_p = 0, best_ab = 0;
@@ -625,11 +683,23 @@ static int cmd_video(const char *id, int q, bool audio_only)
 	for (const char *p = id; *p; p++)
 		if (!isalnum((unsigned char)*p) && *p != '-' && *p != '_')
 			fail("Not a video id");
-	cJSON_AddStringToObject(body, "videoId", id);
-	cJSON_AddBoolToObject(body, "contentCheckOk", 1);
-	cJSON_AddBoolToObject(body, "racyCheckOk", 1);
-	ans = innertube("player", VOS_NAME, VOS_ID, VOS_VER, VOS_UA, body);
-	cJSON_Delete(body);
+	for (int attempt = 0; attempt < 2; attempt++) {
+		const char *r;
+
+		visitor_get(attempt > 0);
+		body = context(VOS_NAME, VOS_VER, true);
+		cJSON_AddStringToObject(body, "videoId", id);
+		cJSON_AddBoolToObject(body, "contentCheckOk", 1);
+		cJSON_AddBoolToObject(body, "racyCheckOk", 1);
+		ans = innertube("player", VOS_NAME, VOS_ID, VOS_VER, VOS_UA, body);
+		cJSON_Delete(body);
+		st = str(ans, "playabilityStatus.status");
+		r = str(ans, "playabilityStatus.reason");
+		/* a bot check: once more with a new visitor id */
+		if (attempt || !st || strcmp(st, "LOGIN_REQUIRED") || !r || !strstr(r, "bot"))
+			break;
+		cJSON_Delete(ans);
+	}
 
 	st = str(ans, "playabilityStatus.status");
 	if (!st || strcmp(st, "OK")) {
@@ -670,9 +740,9 @@ static int cmd_video(const char *id, int q, bool audio_only)
 				best_v = f;
 			}
 		} else if (!strncmp(mime, "audio/mp4", 9) && strstr(mime, "mp4a")) {
-			int score = br + (strstr(mime, "mp4a.40.2") ? 1000000 : 0);
+			int score = br + (strstr(mime, "mp4a.40.2") ? 10000000 : 0);
 
-			if (score > best_ab) {
+			if (!best_a || score > best_ab) {
 				best_ab = score;
 				best_a = f;
 			}
