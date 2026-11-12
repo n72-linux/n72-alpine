@@ -1,0 +1,28 @@
+# n72: YouTube search, stream addresses and thumbnails for n72-ui's
+# YouTube page (InnerTube API over libcurl; see n72-yt.c). Playback is
+# n72-player's, through GStreamer's curlhttpsrc (gst-plugins-bad r51+).
+pkgname=n72-yt
+pkgver=0.1
+pkgrel=1
+pkgdesc="YouTube helper for the iPod touch 2G's launcher"
+url="https://www.youtube.com/"
+arch="all"
+license="MIT"
+options="!check"
+# (gst-plugins-bad r51+ for curlhttpsrc comes from n72-ui's depends: abuild
+# installs depends at build time, and its chroot sees only Alpine's r0)
+depends="ca-certificates"
+makedepends="curl-dev cjson-dev libjpeg-turbo-dev"
+source="n72-yt.c"
+
+build() {
+	${CC:-gcc} $CFLAGS -O2 -Wall -o n72-yt "$srcdir"/n72-yt.c $LDFLAGS \
+		-lcurl -lcjson -lturbojpeg
+}
+
+package() {
+	install -Dm755 n72-yt "$pkgdir"/usr/bin/n72-yt
+}
+sha512sums="
+3fac3642223ca0fe5d37b5ed5af6d36eb0eabfc19f0026896ca14a1430d6481ede5b201d49dd2e11aa099d7bca88d139041346fb0c1689c2943cdf436bb34381  n72-yt.c
+"

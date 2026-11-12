@@ -5,17 +5,20 @@
 #   kms            kmssink (the display's video layer)
 #   videoparsers   h264parse, mpeg4videoparse, h263parse
 #   fdkaac         AAC audio (fdkaacdec)
-# pkgrel 50: ahead of Alpine's rebuilds of 1.28.3.
+#   curl           curlhttpsrc: http(s):// sources (YouTube streams; libcurl is
+#                  shared with n72-yt, lighter than libsoup + glib-networking)
+# pkgrel 50+: ahead of Alpine's rebuilds of 1.28.3.
 pkgname=gst-plugins-bad
 pkgver=1.28.3
-pkgrel=50
-pkgdesc="GStreamer bad plug-ins (n72: V4L2 stateless decoders, kmssink, video parsers, AAC)"
+pkgrel=51
+pkgdesc="GStreamer bad plug-ins (n72: V4L2 stateless decoders, kmssink, video parsers, AAC, curl)"
 url="https://gstreamer.freedesktop.org/"
 arch="all"
 license="LGPL-2.0-or-later"
 replaces="gst-plugins-bad1"
 options="!check"
 makedepends="
+	curl-dev
 	fdk-aac-dev
 	glib-dev
 	gst-plugins-base-dev
@@ -41,6 +44,7 @@ build() {
 		-Dkms=enabled \
 		-Dvideoparsers=enabled \
 		-Dfdkaac=enabled \
+		-Dcurl=enabled \
 		-Dintrospection=disabled \
 		-Dexamples=disabled \
 		-Dtests=disabled \
