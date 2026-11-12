@@ -246,63 +246,106 @@ static uint32_t import_fb(GstBuffer *b, const GstVideoInfo *vi)
 }
 
 /*
+ * 4x4 bytes transposed: rows a, b, c, d (little-endian words) in, col[k]
+ * = (a_k, b_k, c_k, d_k) out. Masks, shifts and halfword packs (ARMv6
+ * PKHBT/PKHTB), not 16 byte extractions: ~3x fewer instructions.
+ */
+static inline void tr4(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t col[4])
+{
+	uint32_t t0 = (a & 0x00ff00ff) | (b & 0x00ff00ff) << 8;		/* a0 b0 a2 b2 */
+	uint32_t t1 = (a >> 8 & 0x00ff00ff) | (b & 0xff00ff00);		/* a1 b1 a3 b3 */
+	uint32_t t2 = (c & 0x00ff00ff) | (d & 0x00ff00ff) << 8;		/* c0 d0 c2 d2 */
+	uint32_t t3 = (c >> 8 & 0x00ff00ff) | (d & 0xff00ff00);		/* c1 d1 c3 d3 */
+
+	col[0] = (t0 & 0xffff) | t2 << 16;
+	col[1] = (t1 & 0xffff) | t3 << 16;
+	col[2] = t0 >> 16 | (t2 & 0xffff0000);
+	col[3] = t1 >> 16 | (t3 & 0xffff0000);
+}
+
+/* source rows a tile: their cache lines serve 8 column steps before going */
+#define TURN_TILE 32
+
+/*
+ * The source rows a tile of dst columns x0..x1 reads, copied from the
+ * decoder's uncached buffer @unc into the cached @stage (same layout) in
+ * bursts (memcpy), just before the tile is turned: still in the cache then.
+ */
+static void stage_rows(uint8_t *stage, const uint8_t *unc, int sp, int h, int r, int x0, int x1)
+{
+	int a = r == 90 ? x0 : h - x1, n = x1 - x0;
+
+	memcpy(stage + (size_t)a * sp, unc + (size_t)a * sp, (size_t)n * sp);
+}
+
+/*
  * A quarter turn of an 8-bit plane (w x h, multiples of 4) into a h x w
  * one. r 90: dst[y][x] = src[x][w-1-y]; r 270: dst[y][x] = src[h-1-x][y]
- * (the picture turns with the screen: LVGL's rotation). Blocks of 4 x 4,
- * word loads (the source is uncached: one word at a time is what costs).
+ * (the picture turns with the screen: LVGL's rotation). The source is the
+ * decoder's (uncached), staged a tile at a time; dst is the display's
+ * (write-combined): a 640x360 picture in ~3.5 ms plus ~2 for the staging.
  */
-#define B(v, i) (((v) >> (8 * (i))) & 0xff)
-static void turn8(uint8_t *dst, int dp, const uint8_t *src, int sp, int w, int h, int r)
+static void turn8(uint8_t *dst, int dp, const uint8_t *unc, uint8_t *src, int sp, int w, int h, int r)
 {
-	int x, y, j;
+	int x0, x, y, j;
 
-	for (y = 0; y < w; y += 4)
-		for (x = 0; x < h; x += 4) {
-			uint32_t s[4];
+	for (x0 = 0; x0 < h; x0 += TURN_TILE) {
+		int x1 = x0 + TURN_TILE < h ? x0 + TURN_TILE : h;
 
-			if (r == 90) {
-				int c = w - 4 - y;
+		stage_rows(src, unc, sp, h, r, x0, x1);
 
-				for (j = 0; j < 4; j++)
-					s[j] = *(const uint32_t *)(src + (x + j) * sp + c);
-				for (j = 0; j < 4; j++)
-					*(uint32_t *)(dst + (y + j) * dp + x) =
-						B(s[0], 3 - j) | B(s[1], 3 - j) << 8 |
-						B(s[2], 3 - j) << 16 | B(s[3], 3 - j) << 24;
-			} else {
-				for (j = 0; j < 4; j++)
-					s[j] = *(const uint32_t *)(src + (h - 1 - x - j) * sp + y);
-				for (j = 0; j < 4; j++)
-					*(uint32_t *)(dst + (y + j) * dp + x) =
-						B(s[0], j) | B(s[1], j) << 8 |
-						B(s[2], j) << 16 | B(s[3], j) << 24;
+		for (y = 0; y < w; y += 4)
+			for (x = x0; x < x1; x += 4) {
+				uint32_t col[4];
+
+				if (r == 90) {
+					const uint8_t *p = src + x * sp + (w - 4 - y);
+
+					tr4(*(const uint32_t *)p, *(const uint32_t *)(p + sp),
+					    *(const uint32_t *)(p + 2 * sp), *(const uint32_t *)(p + 3 * sp), col);
+					for (j = 0; j < 4; j++)
+						*(uint32_t *)(dst + (y + j) * dp + x) = col[3 - j];
+				} else {
+					const uint8_t *p = src + (h - 1 - x) * sp + y;
+
+					tr4(*(const uint32_t *)p, *(const uint32_t *)(p - sp),
+					    *(const uint32_t *)(p - 2 * sp), *(const uint32_t *)(p - 3 * sp), col);
+					for (j = 0; j < 4; j++)
+						*(uint32_t *)(dst + (y + j) * dp + x) = col[j];
+				}
 			}
-		}
+	}
 }
 
 /* The same for the 16-bit (Cb, Cr) plane: w x h pairs, even sizes. */
-static void turn16(uint8_t *dst, int dp, const uint8_t *src, int sp, int w, int h, int r)
+static void turn16(uint8_t *dst, int dp, const uint8_t *unc, uint8_t *src, int sp, int w, int h, int r)
 {
-	int x, y;
+	int x0, x, y;
 
-	for (y = 0; y < w; y += 2)
-		for (x = 0; x < h; x += 2) {
-			uint32_t s0, s1;
+	for (x0 = 0; x0 < h; x0 += TURN_TILE) {
+		int x1 = x0 + TURN_TILE < h ? x0 + TURN_TILE : h;
 
-			if (r == 90) {
-				int c = (w - 2 - y) * 2;
+		stage_rows(src, unc, sp, h, r, x0, x1);
 
-				s0 = *(const uint32_t *)(src + x * sp + c);
-				s1 = *(const uint32_t *)(src + (x + 1) * sp + c);
-				*(uint32_t *)(dst + y * dp + x * 2) = (s0 >> 16) | (s1 & 0xffff0000);
-				*(uint32_t *)(dst + (y + 1) * dp + x * 2) = (s0 & 0xffff) | s1 << 16;
-			} else {
-				s0 = *(const uint32_t *)(src + (h - 1 - x) * sp + y * 2);
-				s1 = *(const uint32_t *)(src + (h - 2 - x) * sp + y * 2);
-				*(uint32_t *)(dst + y * dp + x * 2) = (s0 & 0xffff) | s1 << 16;
-				*(uint32_t *)(dst + (y + 1) * dp + x * 2) = (s0 >> 16) | (s1 & 0xffff0000);
+		for (y = 0; y < w; y += 2)
+			for (x = x0; x < x1; x += 2) {
+				uint32_t s0, s1;
+
+				if (r == 90) {
+					int c = (w - 2 - y) * 2;
+
+					s0 = *(const uint32_t *)(src + x * sp + c);
+					s1 = *(const uint32_t *)(src + (x + 1) * sp + c);
+					*(uint32_t *)(dst + y * dp + x * 2) = (s0 >> 16) | (s1 & 0xffff0000);
+					*(uint32_t *)(dst + (y + 1) * dp + x * 2) = (s0 & 0xffff) | s1 << 16;
+				} else {
+					s0 = *(const uint32_t *)(src + (h - 1 - x) * sp + y * 2);
+					s1 = *(const uint32_t *)(src + (h - 2 - x) * sp + y * 2);
+					*(uint32_t *)(dst + y * dp + x * 2) = (s0 & 0xffff) | s1 << 16;
+					*(uint32_t *)(dst + (y + 1) * dp + x * 2) = (s0 >> 16) | (s1 & 0xffff0000);
+				}
 			}
-		}
+	}
 }
 
 /*
@@ -355,23 +398,43 @@ static void show(GstSample *s)
 			int sy = GST_VIDEO_FRAME_PLANE_STRIDE(&f, 0);
 			int sc = GST_VIDEO_FRAME_PLANE_STRIDE(&f, 1);
 
+			size_t ysz = (size_t)sy * h;
+
 			/*
-			 * The decoder's buffers are uncached: read them in
-			 * bursts (memcpy's multi-word loads) into cached memory
-			 * first, then turn from there; word by word straight
-			 * from them took 9 ms a picture (480 x 320), this 3.
+			 * Into the display's buffer directly; the source staged
+			 * in cached memory a tile at a time (turn8/turn16).
 			 */
-			if (stage_size < (size_t)sy * h) {
+			if (stage_size < ysz) {
 				free(stage);
-				stage_size = (size_t)sy * h;
+				stage_size = ysz;
 				stage = malloc(stage_size);
 			}
 			if (stage) {
-				memcpy(stage, GST_VIDEO_FRAME_PLANE_DATA(&f, 0), (size_t)sy * h);
-				turn8(dumb[d].map, dumb[d].pitch, stage, sy, w, h, r);
-				memcpy(stage, GST_VIDEO_FRAME_PLANE_DATA(&f, 1), (size_t)sc * h / 2);
-				turn16(dumb[d].map + dumb[d].pitch * w, dumb[d].pitch, stage, sc,
-				       w / 2, h / 2, r);
+				gint64 t0 = g_get_monotonic_time();
+				static gint64 tsum, n;
+
+				turn8(dumb[d].map, dumb[d].pitch, GST_VIDEO_FRAME_PLANE_DATA(&f, 0),
+				      stage, sy, w, h, r);
+				if (n == 10 && getenv("N72_PLAYER_CHECK")) {
+					/* (the turned luma against the definition, once) */
+					int x, y, bad = 0;
+
+					for (y = 0; y < w; y++)
+						for (x = 0; x < h; x++) {
+							uint8_t want = r == 90 ? stage[x * sy + (w - 1 - y)]
+									       : stage[(h - 1 - x) * sy + y];
+
+							bad += dumb[d].map[y * dumb[d].pitch + x] != want;
+						}
+					fprintf(stderr, "n72-player: turn check: %d of %d luma pixels wrong\n",
+						bad, w * h);
+				}
+				turn16(dumb[d].map + dumb[d].pitch * w, dumb[d].pitch,
+				       GST_VIDEO_FRAME_PLANE_DATA(&f, 1), stage, sc, w / 2, h / 2, r);
+				tsum += g_get_monotonic_time() - t0;
+				if (++n == 100 && getenv("N72_PLAYER_DEBUG"))
+					fprintf(stderr, "n72-player: turn: %.2f ms a picture\n",
+						tsum / 100 / 1000.0);
 			}
 			gst_video_frame_unmap(&f);
 			fb = dumb[d].fb;
