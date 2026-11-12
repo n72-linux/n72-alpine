@@ -33,6 +33,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/inotify.h>
 #include <sys/syscall.h>
 #include <pthread.h>
 #include <sched.h>
@@ -864,6 +865,29 @@ static gboolean route_poll(gpointer ud)
 	return G_SOURCE_CONTINUE;
 }
 
+static gboolean route_ev(gint fd, GIOCondition c, gpointer ud)
+{
+	char buf[1024] __attribute__((aligned(__alignof__(struct inotify_event))));
+	gboolean ours = FALSE;
+	ssize_t n;
+
+	(void)c;
+	while ((n = read(fd, buf, sizeof(buf))) > 0) {
+		char *p = buf;
+
+		while (p < buf + n) {
+			struct inotify_event *ev = (struct inotify_event *)p;
+
+			if (ev->len && !strcmp(ev->name, "n72-audio"))
+				ours = TRUE;
+			p += sizeof(*ev) + ev->len;
+		}
+	}
+	if (ours)
+		route_poll(ud);
+	return G_SOURCE_CONTINUE;
+}
+
 static gboolean on_term(gpointer ud)
 {
 	(void)ud;
@@ -1160,7 +1184,17 @@ int main(int argc, char **argv)
 	gst_bus_add_watch(gst_element_get_bus(pipe_), on_bus, NULL);
 	gst_bus_set_sync_handler(gst_element_get_bus(pipe_), on_sync, NULL, NULL);
 	route_read(route_addr, sizeof(route_addr));	/* (what "default" is now) */
-	g_timeout_add_seconds(1, route_poll, NULL);
+	{
+		/* n72-audio-route's file changing (inotify on /run), not a look
+		 * every second */
+		int ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+
+		if (ino >= 0 && inotify_add_watch(ino, "/run", IN_CREATE | IN_DELETE |
+						  IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM) >= 0)
+			g_unix_fd_add(ino, G_IO_IN, route_ev, NULL);
+		else
+			g_timeout_add_seconds(1, route_poll, NULL);
+	}
 	g_timeout_add(500, pos_track, NULL);
 	g_unix_signal_add(SIGTERM, on_term, NULL);
 	g_unix_signal_add(SIGINT, on_term, NULL);
