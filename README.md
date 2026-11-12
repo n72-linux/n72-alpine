@@ -23,8 +23,8 @@ Output in `alpine-work/`: `repo/armhf/` (packages + APKINDEX),
 | n72-base | OpenRC services: n72-usbnet (usb0 + rescue telnet), n72-wifi (power sequence around wpa_supplicant/udhcpc), n72-zram, n72-clock (USB host's HTTP Date as NTP fallback) |
 | n72-gles | libn72gles as libEGL/libGLESv1_CM/libgbm (provides the so: names), headers, demos |
 | n72-ui | the launcher and its OpenRC service |
-| n72-tools | n72h264, n72mpvd, n72scale, n72shell, n72touch, n72vlayer, n72tone, n72-img, n72-kexec |
-| n72-firmware | touch, Wi-Fi, MBX and NAND sequencer firmware from this iPod's iOS. Local only, never published |
+| n72-tools | n72h264, n72mpvd, n72scale, n72shell, n72touch, n72vlayer, n72tone, n72amc, n72amcdec, n72-img, n72-kexec; `amcdec`, the GStreamer decoder on the AMC audio coprocessor (/usr/lib/gstreamer-1.0/libgstamc.so) |
+| n72-firmware | touch, Wi-Fi, MBX, NAND sequencer and AMC codec firmware (apple/amc-*.bin, `tools/amc-fw-from-kext.py` from iOS's AppleAMC_r2) from this iPod's iOS. Local only, never published |
 
 ## Boot
 

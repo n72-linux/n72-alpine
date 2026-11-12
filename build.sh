@@ -62,7 +62,7 @@ build_programs() {
 	mkdir -p "$TOOLS_OUT"
 	local f
 	for f in video/n72h264 video/n72mpvd video/n72scale video/n72shell video/n72touch video/n72vlayer \
-		 audio/n72tone nand/n72-img; do
+		 audio/n72tone audio/n72amc nand/n72-img; do
 		$CC -O2 -static -Wall -idirafter "$KHDR" -o "$TOOLS_OUT/${f#*/}" \
 			"$W/n72-ramboot/tools/$f.c" -lm 2>&1 | grep -E 'error' || true
 		[ -x "$TOOLS_OUT/${f#*/}" ] || { echo "failed: $f"; exit 1; }
@@ -80,6 +80,13 @@ build_programs() {
 		$(PKG_CONFIG_SYSROOT_DIR=/sysroot PKG_CONFIG_LIBDIR=/sysroot/usr/lib/pkgconfig:/sysroot/usr/share/pkgconfig \
 		  pkg-config --cflags --libs gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-allocators-1.0 libdrm)
 	${CROSS}strip "$TOOLS_OUT/n72-player"
+	# amcdec: GStreamer decoder on the AMC audio coprocessor (/dev/amc)
+	say "gst-amc"
+	mkdir -p "$OUT/gst-amc"
+	$CC -O2 -Wall -fPIC -shared -idirafter "$KHDR" -o "$OUT/gst-amc/libgstamc.so" "$A/pkg/n72-tools/gst/gstamcdec.c" \
+		$(PKG_CONFIG_SYSROOT_DIR=/sysroot PKG_CONFIG_LIBDIR=/sysroot/usr/lib/pkgconfig:/sysroot/usr/share/pkgconfig \
+		  pkg-config --cflags --libs gstreamer-1.0 gstreamer-base-1.0 gstreamer-audio-1.0)
+	${CROSS}strip "$OUT/gst-amc/libgstamc.so"
 	ls "$TOOLS_OUT"
 }
 
@@ -118,7 +125,9 @@ stage_pkg() {	# stage_pkg NAME: fill $STAGE/NAME with the package's files
 		;;
 	n72-tools)
 		mkdir -p "$d/usr/bin"
-		install -m 0755 "$TOOLS_OUT"/* "$d/usr/bin/" ;;
+		install -m 0755 "$TOOLS_OUT"/* "$d/usr/bin/"
+		mkdir -p "$d/usr/lib/gstreamer-1.0"
+		install -m 0755 "$OUT/gst-amc/libgstamc.so" "$d/usr/lib/gstreamer-1.0/" ;;
 	n72-firmware)
 		local dump="$W/n72-ramboot/ios-dump" fw="$d/lib/firmware"
 		mkdir -p "$fw/apple" "$fw/brcm"
@@ -127,6 +136,9 @@ stage_pkg() {	# stage_pkg NAME: fill $STAGE/NAME with the package's files
 		install -m 0644 "$dump/firmware/wifi/4325b0/default.bin" "$fw/brcm/brcmfmac4325-sdio.bin"
 		install -m 0644 "$dump/firmware/wifi/4325b0/bcm94325sdgmdl2.txt" "$fw/brcm/brcmfmac4325-sdio.txt"
 		cp -R "$W/n72-firmware/apple-mbx" "$W/n72-firmware/s5l8720-fmss" "$fw/"
+		# AMC audio coprocessor codecs, placed for the SRAM (s5l8720-amc)
+		python3 -I "$A/tools/amc-fw-from-kext.py" \
+			"$dump/AppleAMC_r2/kext.bin" "$fw/apple" >/dev/null
 		# Bluetooth: Apple's patch for the BCM4325D0 (without it A2DP stalls)
 		python3 -I "$A/tools/bt-patch-from-bluetool.py" \
 			"$dump/system/usr-sbin/BlueTool" "$fw/brcm/BCM.apple,n72.hcd" >/dev/null ;;
