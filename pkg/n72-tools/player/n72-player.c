@@ -32,6 +32,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -304,6 +305,25 @@ static void turn16(uint8_t *dst, int dp, const uint8_t *src, int sp, int w, int 
 		}
 }
 
+/*
+ * The picture's layout from its caps: plain NV12, or DMA_DRM caps
+ * (memory:DMABuf, drm-format NV12) as the V4L2 decoders give when asked
+ * for dma-bufs; false for anything else.
+ */
+static gboolean nv12_info(GstCaps *caps, GstVideoInfo *vi)
+{
+	if (gst_video_is_dma_drm_caps(caps)) {
+		GstVideoInfoDmaDrm d;
+
+		if (!gst_video_info_dma_drm_from_caps(&d, caps) || d.drm_fourcc != DRM_FORMAT_NV12 ||
+		    d.drm_modifier != DRM_FORMAT_MOD_LINEAR)
+			return FALSE;
+		return gst_video_info_dma_drm_to_video_info(&d, vi) &&
+		       GST_VIDEO_INFO_FORMAT(vi) == GST_VIDEO_FORMAT_NV12;
+	}
+	return gst_video_info_from_caps(vi, caps) && GST_VIDEO_INFO_FORMAT(vi) == GST_VIDEO_FORMAT_NV12;
+}
+
 /* Show @s (NULL: the one on screen again, after a turn). */
 static void show(GstSample *s)
 {
@@ -315,8 +335,7 @@ static void show(GstSample *s)
 	g_mutex_lock(&show_mx);
 	if (!s)
 		s = shown ? gst_sample_ref(shown) : NULL;
-	if (!s || !gst_video_info_from_caps(&vi, gst_sample_get_caps(s)) ||
-	    GST_VIDEO_INFO_FORMAT(&vi) != GST_VIDEO_FORMAT_NV12) {
+	if (!s || !nv12_info(gst_sample_get_caps(s), &vi)) {
 		if (s)
 			gst_sample_unref(s);
 		g_mutex_unlock(&show_mx);
@@ -617,9 +636,16 @@ static GstElement *audio_branch(void)
 
 	cv = gst_element_factory_make("audioconvert", NULL);
 	rs = gst_element_factory_make("audioresample", NULL);
-	sk = gst_element_factory_make("autoaudiosink", NULL);
-	if (!sk)
-		sk = gst_element_factory_make("alsasink", NULL);
+	/*
+	 * ALSA's default (the built-in output, or a Bluetooth speaker), with
+	 * 200 ms of buffer: the player runs below the launcher (nice 5), and a
+	 * launcher animation may hold the CPU for a few frames.
+	 */
+	sk = gst_element_factory_make("alsasink", NULL);
+	if (sk)
+		g_object_set(sk, "buffer-time", (gint64)200000, "latency-time", (gint64)20000, NULL);
+	else
+		sk = gst_element_factory_make("autoaudiosink", NULL);
 	if (!cv || !rs || !sk)
 		return NULL;
 	gst_bin_add_many(GST_BIN(b), cv, rs, sk, NULL);
@@ -663,6 +689,34 @@ static void on_no_more_pads(GstElement *dec, gpointer ud)
 		g_idle_add(drop_unused, NULL);	/* (from the main loop) */
 }
 
+/*
+ * decodebin has its decoders settle their allocation before their pads
+ * are exposed and linked to anything: it asks here (autoplug-query)
+ * instead. Answer for the appsink: it takes GstVideoMeta (strides, plane
+ * offsets). Without that, the stateless V4L2 decoders copy every picture
+ * out of their own (uncached) buffers into system memory (~20 % of the CPU
+ * at 640x360, 30 fps) and there is no dma-buf to show without a second
+ * copy; with it, their own buffers, dma-bufs, reach the display as they are.
+ */
+static gboolean on_autoplug_query(GstElement *bin, GstPad *pad, GstElement *el,
+				  GstQuery *q, gpointer ud)
+{
+	GstCaps *c = NULL;
+
+	(void)bin;
+	(void)pad;
+	(void)el;
+	if (GPOINTER_TO_INT(ud) || GST_QUERY_TYPE(q) != GST_QUERY_ALLOCATION)
+		return FALSE;
+	gst_query_parse_allocation(q, &c, NULL);
+	if (!c || gst_caps_is_empty(c) ||
+	    !g_str_has_prefix(gst_structure_get_name(gst_caps_get_structure(c, 0)), "video/x-raw"))
+		return FALSE;
+	if (!gst_query_find_allocation_meta(q, GST_VIDEO_META_API_TYPE, NULL))
+		gst_query_add_allocation_meta(q, GST_VIDEO_META_API_TYPE, NULL);
+	return TRUE;
+}
+
 static GstElement *decoder_for(const char *uri, gboolean is_audio_src)
 {
 	GstElement *d = gst_element_factory_make("uridecodebin", NULL);
@@ -672,6 +726,8 @@ static GstElement *decoder_for(const char *uri, gboolean is_audio_src)
 	g_object_set(d, "uri", uri, NULL);
 	g_signal_connect(d, "pad-added", G_CALLBACK(on_pad), GINT_TO_POINTER(is_audio_src));
 	g_signal_connect(d, "no-more-pads", G_CALLBACK(on_no_more_pads), NULL);
+	g_signal_connect(d, "autoplug-query", G_CALLBACK(on_autoplug_query),
+			 GINT_TO_POINTER(is_audio_src));
 	ndecoders++;
 	return d;
 }
@@ -720,6 +776,10 @@ int main(int argc, char **argv)
 
 	if (argc == 3 && !strcmp(argv[1], "--ctl"))
 		return ctl(argv[2]);
+	/* below the launcher: its touch response and animations come first
+	 * (decoding is the hardware's; 200 ms of sound is buffered) */
+	if (setpriority(PRIO_PROCESS, 0, 5))
+		;
 	gst_init(&argc, &argv);
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--audio") && i + 1 < argc)
@@ -766,6 +826,8 @@ int main(int argc, char **argv)
 		fprintf(stderr, "n72-player: missing GStreamer elements\n");
 		return 1;
 	}
+	/* (the decoders' DMA_DRM caps carry no usable modifier: plain NV12,
+	 * in their own dma-bufs all the same, see on_autoplug_query) */
 	caps = gst_caps_from_string("video/x-raw,format=NV12");
 	g_object_set(vsink, "caps", caps, "sync", TRUE, "max-buffers", 1,
 		     "enable-last-sample", FALSE, "qos", TRUE, NULL);
