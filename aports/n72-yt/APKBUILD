@@ -3,7 +3,7 @@
 # n72-player's, through GStreamer's curlhttpsrc (gst-plugins-bad r51+).
 pkgname=n72-yt
 pkgver=0.1
-pkgrel=4
+pkgrel=5
 pkgdesc="YouTube helper for the iPod touch 2G's launcher"
 url="https://www.youtube.com/"
 arch="all"
@@ -24,5 +24,5 @@ package() {
 	install -Dm755 n72-yt "$pkgdir"/usr/bin/n72-yt
 }
 sha512sums="
-3cdb431073df0a8fa97f7b9b1dacf79e5dfa8539c73c34e52d1b86b0f1c37754d308f183c5ff702178e65441f98cd2bdc9292707c87898ce3bdec2eac55768a5  n72-yt.c
+3ecae5ab1b35360b0d763e77b9d888f87c31f38aeb25f2b3f71cf1a97bc5a4ba08512b5edf9d77c9239d8572952a5c43b82b669401c187dee933a56d0f794955  n72-yt.c
 "

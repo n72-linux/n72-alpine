@@ -25,10 +25,9 @@
  *   T id                                        a thumbnail is ready
  *   E message                                   failed (exit status 1)
  *
- * Why these clients (2026-11): search uses the mobile web client (MWEB:
- * 1/8 of the desktop client's JSON); the player uses the visionOS client,
- * whose stream addresses need neither a JavaScript challenge nor a PO
- * token (checked against yt-dlp 2026.08.19's client table). It offers
+ * Why these clients: search uses the mobile web client (MWEB: 1/8 of the
+ * desktop client's JSON); the player uses the visionOS client, whose stream
+ * addresses need neither a JavaScript challenge nor a PO token. It offers
  * separate video (H.264 Main, up to 1080p; the decoder here takes up to
  * 720x576) and audio (AAC) streams. googlevideo answers a request without
  * a byte range with 384 kB and then stalls; with one, at full speed, so
@@ -629,6 +628,76 @@ static void result(cJSON *v)
 	n_results++;
 }
 
+/* The first object under key @key anywhere in @o (depth first). */
+static cJSON *find(cJSON *o, const char *key)
+{
+	cJSON *c, *r;
+
+	if (!o)
+		return NULL;
+	for (c = o->child; c; c = c->next) {
+		if (c->string && !strcmp(c->string, key))
+			return c;
+		if ((cJSON_IsObject(c) || cJSON_IsArray(c)) && (r = find(c, key)))
+			return r;
+	}
+	return NULL;
+}
+
+/*
+ * The newer result layout (lockupViewModel), which YouTube serves to some
+ * visitor ids instead of videoWithContextRenderer: the title, a thumbnail
+ * badge with the length, and a byline row of parts: the channel (with its
+ * avatar), views ("15M", a play icon) and age ("10y ago").
+ */
+static void lockup(cJSON *v)
+{
+	char len[32] = "", chan[160] = "", views[64] = "", age[64] = "";
+	const char *id = str(v, "contentId"), *type = str(v, "contentType"), *title;
+	cJSON *badge, *row, *part;
+	int k = 0;
+
+	if (!id || (type && strcmp(type, "LOCKUP_CONTENT_TYPE_VIDEO")))
+		return;		/* (playlists, channels, Shorts shelves) */
+	title = str(v, "metadata.lockupMetadataViewModel.title.content");
+	badge = find(get(v, "contentImage"), "thumbnailBadgeViewModel");
+	if (badge) {
+		const char *t = str(badge, "text"), *st = str(badge, "badgeStyle");
+
+		if (st && strstr(st, "LIVE"))
+			snprintf(len, sizeof(len), "LIVE");
+		else if (t)
+			snprintf(len, sizeof(len), "%s", t);
+	}
+	if (!len[0])
+		snprintf(len, sizeof(len), "LIVE");	/* (no length: live or upcoming) */
+	row = get(v, "metadata.lockupMetadataViewModel.metadata.contentMetadataViewModel."
+		  "metadataRows.0.metadataParts");
+	cJSON_ArrayForEach(part, row) {
+		const char *t = str(part, "avatarStack.avatarStackViewModel.text.content");
+		const char *icon = str(part, "leadingIcon.name");
+
+		if (t) {
+			snprintf(chan, sizeof(chan), "%s", t);
+			continue;
+		}
+		t = str(part, "text.content");
+		if (!t)
+			continue;
+		if (icon && strstr(icon, "PLAY"))
+			snprintf(views, sizeof(views), "%s views", t);
+		else if (!chan[0] && k == 0)
+			snprintf(chan, sizeof(chan), "%s", t);
+		else if (!views[0])
+			snprintf(views, sizeof(views), "%s", t);
+		else
+			snprintf(age, sizeof(age), "%s", t);
+		k++;
+	}
+	put("V", 6, id, title, chan, len, views, age);
+	n_results++;
+}
+
 static void token(cJSON *c)
 {
 	const char *t = str(c, "token");
@@ -653,6 +722,8 @@ static int cmd_search(const char *query, const char *more)
 	ans = innertube("search", MWEB_NAME, "2", MWEB_VER, MWEB_UA, body);
 	cJSON_Delete(body);
 	walk(ans, "videoWithContextRenderer", result);
+	if (!n_results)
+		walk(ans, "lockupViewModel", lockup);
 	if (!n_results)	/* (the desktop renderer, should MWEB change) */
 		walk(ans, "videoRenderer", result);
 	walk(ans, "continuationCommand", token);
