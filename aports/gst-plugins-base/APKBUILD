@@ -1,0 +1,64 @@
+# n72: a lean build of Alpine 3.24's gst-plugins-base 1.28.3 for the iPod
+# touch 2G: playback without GL, X11, Pango or Qt (Alpine's pulls in Mesa
+# with LLVM, X11, Pango/Cairo, ...: most of ~300 MB on a 2 GB root).
+#   playback typefind gio-typefinder app pbtypes rawparse  playbin and friends
+#   audioconvert audioresample volume alsa                 sound to ALSA
+#   videoconvertscale                                      CPU fallback
+#   audiotestsrc videotestsrc                              tests
+#   ogg vorbis opus                                        Ogg/WebM audio
+#   tools                                                  gst-play-1.0, gst-discoverer
+#   drm                                                    DRM dumb allocator (kmssink needs it)
+# pkgrel 50: ahead of Alpine's rebuilds of 1.28.3.
+pkgname=gst-plugins-base
+pkgver=1.28.3
+pkgrel=51
+pkgdesc="GStreamer base plug-ins (n72: playback, ALSA, no GL/X11/Pango)"
+url="https://gstreamer.freedesktop.org/"
+arch="all"
+license="LGPL-2.0-or-later"
+replaces="gst-plugins-base1"
+options="!check"
+makedepends="
+	alsa-lib-dev
+	glib-dev
+	gstreamer-dev
+	libdrm-dev
+	libogg-dev
+	libvorbis-dev
+	meson
+	opus-dev
+	zlib-dev
+	"
+subpackages="$pkgname-dev $pkgname-doc"
+source="https://gstreamer.freedesktop.org/src/gst-plugins-base/gst-plugins-base-$pkgver.tar.xz"
+ldpath="/usr/lib/gstreamer-1.0"
+
+build() {
+	# (plain meson: abuild-meson passes --auto-features=enabled)
+	meson setup \
+		--prefix=/usr --libdir=lib --libexecdir=lib --sysconfdir=/etc \
+		--localstatedir=/var --buildtype=plain --wrap-mode=nofallback \
+		-Dpackage-origin="https://alpinelinux.org" \
+		-Dpackage-name="GStreamer base plug-ins (n72-alpine)" \
+		--auto-features=disabled \
+		-Dplayback=enabled -Dtypefind=enabled -Dgio-typefinder=enabled \
+		-Dapp=enabled -Dpbtypes=enabled -Drawparse=enabled \
+		-Daudioconvert=enabled -Daudioresample=enabled -Dvolume=enabled \
+		-Dalsa=enabled -Dvideoconvertscale=enabled \
+		-Daudiotestsrc=enabled -Dvideotestsrc=enabled \
+		-Dogg=enabled -Dvorbis=enabled -Dopus=enabled \
+		-Dtools=enabled \
+		-Ddrm=enabled \
+		-Dintrospection=disabled -Dexamples=disabled -Dtests=disabled \
+		-Ddoc=disabled -Dnls=disabled -Dorc=disabled \
+		. output
+	meson compile -C output
+}
+
+package() {
+	DESTDIR="$pkgdir" meson install --no-rebuild -C output
+}
+
+sha512sums="
+768092d8c06996540bb2166051b7b2eca9329ab7f618c9086af6c133b73ac41d52d4e44cad57e79c6e65faca28cf1084765fde068930854733ac8247e85a4d24  gst-plugins-base-1.28.3.tar.xz
+"

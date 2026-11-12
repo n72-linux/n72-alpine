@@ -68,6 +68,11 @@ build_programs() {
 		[ -x "$TOOLS_OUT/${f#*/}" ] || { echo "failed: $f"; exit 1; }
 		${CROSS}strip "$TOOLS_OUT/${f#*/}"
 	done
+	# our own small tools (pkg/n72-tools/src)
+	for f in "$A"/pkg/n72-tools/src/*.c; do
+		$CC -O2 -static -Wall -idirafter "$KHDR" -o "$TOOLS_OUT/$(basename "$f" .c)" "$f"
+		${CROSS}strip "$TOOLS_OUT/$(basename "$f" .c)"
+	done
 	ls "$TOOLS_OUT"
 }
 
@@ -88,9 +93,10 @@ stage_pkg() {	# stage_pkg NAME: fill $STAGE/NAME with the package's files
 		install -Dm 0755 "$W/n72-ui-build/n72-ui" "$d/usr/bin/n72-ui"
 		mkdir -p "$d/usr/share/n72-ui/apps"
 		install -m 0644 "$W"/n72-ui/apps/*.app "$d/usr/share/n72-ui/apps/"
-		# the Video tile's clip, if there is one (not in git)
-		[ -f "$W/n72-ramboot/tools/video/demo.h264" ] &&
-			install -m 0644 "$W/n72-ramboot/tools/video/demo.h264" "$d/usr/share/n72-ui/demo.h264"
+		# the Video tile's clip, if there is one (not in git): MP4, for
+		# n72-video (a raw .h264 stream has no timing)
+		[ -f "$W/n72-ramboot/tools/video/demo.mp4" ] &&
+			install -m 0644 "$W/n72-ramboot/tools/video/demo.mp4" "$d/usr/share/n72-ui/demo.mp4"
 		;;
 	n72-tools)
 		mkdir -p "$d/usr/bin"
@@ -135,8 +141,8 @@ build_packages() {
 		-I "depends:so:libc.musl-armhf.so.1"
 	mkpkg n72-ui "Touch launcher for the iPod touch 2G" \
 		-I "depends:openrc"
-	mkpkg n72-tools "iPod touch 2G tools: video decoders, scaler, display layers, audio, NAND image" \
-		-I "depends:kexec-tools"
+	mkpkg n72-tools "iPod touch 2G tools: video player, decoder and display tests, audio, NAND image" \
+		-I "depends:kexec-tools gst-plugins-base gst-plugins-good gst-plugins-bad"
 	mkpkg n72-firmware "Firmware for the iPod touch 2G (from this device's iOS; local only)"
 	mkpkg n72-base "iPod touch 2G: services (USB networking, Wi-Fi, zram, clock)" \
 		-I "depends:openrc busybox-extras iproute2-minimal wpa_supplicant wpa_supplicant-openrc iw alsa-utils n72-firmware"
@@ -144,6 +150,9 @@ build_packages() {
 	mkdir -p "$T/keys" && cp "$OUT/$KEYNAME" "$T/keys/"
 	(cd "$REPO/$ARCH" && apk mkndx --keys-dir "$T/keys" --sign-key "$KEY" -d "n72 local" \
 		-o APKINDEX.tar.gz *.apk)
+	# apk fetches a package from <repo>/<its arch>/: noarch subpackages
+	# (*-openrc, *-doc of aports/ builds) sit in armhf/ as well
+	ln -sfn "$ARCH" "$REPO/noarch"
 	ls -l "$REPO/$ARCH"
 }
 

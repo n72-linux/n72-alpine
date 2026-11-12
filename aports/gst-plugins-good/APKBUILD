@@ -1,0 +1,57 @@
+# n72: a lean build of Alpine 3.24's gst-plugins-good 1.28.3 for the iPod
+# touch 2G: containers, V4L2 and common audio for video playback (Alpine's
+# pulls in libsoup, PulseAudio, Cairo, GTK bits, many codecs).
+#   isomp4 matroska avi flv          MP4/MOV, MKV/WebM, AVI, FLV
+#   v4l2                             stateful V4L2 (MPEG-4/H.263 block, scaler)
+#   autodetect audioparsers id3demux apetag wavparse   sinks and audio files
+#   mpg123                           MP3
+# pkgrel 50: ahead of Alpine's rebuilds of 1.28.3.
+pkgname=gst-plugins-good
+pkgver=1.28.3
+pkgrel=50
+pkgdesc="GStreamer good plug-ins (n72: containers, V4L2, MP3)"
+url="https://gstreamer.freedesktop.org/"
+arch="all"
+license="LGPL-2.0-or-later"
+replaces="gst-plugins-good1 gst-plugins-ugly"
+options="!check"
+makedepends="
+	bzip2-dev
+	glib-dev
+	gst-plugins-base-dev
+	gstreamer-dev
+	libgudev-dev
+	linux-headers
+	meson
+	mpg123-dev
+	zlib-dev
+	"
+source="https://gstreamer.freedesktop.org/src/gst-plugins-good/gst-plugins-good-$pkgver.tar.xz"
+ldpath="/usr/lib/gstreamer-1.0"
+
+build() {
+	# (plain meson: abuild-meson passes --auto-features=enabled)
+	meson setup \
+		--prefix=/usr --libdir=lib --libexecdir=lib --sysconfdir=/etc \
+		--localstatedir=/var --buildtype=plain --wrap-mode=nofallback \
+		-Dpackage-origin="https://alpinelinux.org" \
+		-Dpackage-name="GStreamer good plug-ins (n72-alpine)" \
+		--auto-features=disabled \
+		-Disomp4=enabled -Dmatroska=enabled -Davi=enabled -Dflv=enabled \
+		-Dv4l2=enabled -Dv4l2-probe=true -Dv4l2-gudev=enabled \
+		-Dautodetect=enabled -Daudioparsers=enabled -Did3demux=enabled \
+		-Dapetag=enabled -Dwavparse=enabled -Dmpg123=enabled \
+		-Dbz2=enabled \
+		-Dexamples=disabled -Dtests=disabled -Ddoc=disabled -Dnls=disabled \
+		-Dorc=disabled \
+		. output
+	meson compile -C output
+}
+
+package() {
+	DESTDIR="$pkgdir" meson install --no-rebuild -C output
+}
+
+sha512sums="
+dafa5f402e5b9f590800036fb7c33192135563e39665cf161e44e781a9f82ff5dec5db6e37e6ca4ca2190f32a6ceb796a31246a08854f9c9fa3f7ae2a0281b01  gst-plugins-good-1.28.3.tar.xz
+"

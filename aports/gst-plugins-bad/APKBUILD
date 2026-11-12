@@ -1,0 +1,60 @@
+# n72: a lean build of Alpine 3.24's gst-plugins-bad 1.28.3 for the iPod
+# touch 2G: only the plug-ins its video playback uses (Alpine's builds
+# every one, with ~300 MB of dependencies on 128 MB of RAM and a 2 GB root).
+#   v4l2codecs     stateless V4L2 decoders (v4l2slh264dec: the H.264 block)
+#   kms            kmssink (the display's video layer)
+#   videoparsers   h264parse, mpeg4videoparse, h263parse
+#   fdkaac         AAC audio (fdkaacdec)
+# pkgrel 50: ahead of Alpine's rebuilds of 1.28.3.
+pkgname=gst-plugins-bad
+pkgver=1.28.3
+pkgrel=50
+pkgdesc="GStreamer bad plug-ins (n72: V4L2 stateless decoders, kmssink, video parsers, AAC)"
+url="https://gstreamer.freedesktop.org/"
+arch="all"
+license="LGPL-2.0-or-later"
+replaces="gst-plugins-bad1"
+options="!check"
+makedepends="
+	fdk-aac-dev
+	glib-dev
+	gst-plugins-base-dev
+	gstreamer-dev
+	libdrm-dev
+	libgudev-dev
+	linux-headers
+	meson
+	"
+subpackages="$pkgname-dev"
+source="https://gstreamer.freedesktop.org/src/gst-plugins-bad/gst-plugins-bad-$pkgver.tar.xz"
+ldpath="/usr/lib/gstreamer-1.0"
+
+build() {
+	# (plain meson: abuild-meson passes --auto-features=enabled)
+	meson setup \
+		--prefix=/usr --libdir=lib --libexecdir=lib --sysconfdir=/etc \
+		--localstatedir=/var --buildtype=plain --wrap-mode=nofallback \
+		-Dpackage-origin="https://alpinelinux.org" \
+		-Dpackage-name="GStreamer bad plug-ins (n72-alpine)" \
+		--auto-features=disabled \
+		-Dv4l2codecs=enabled \
+		-Dkms=enabled \
+		-Dvideoparsers=enabled \
+		-Dfdkaac=enabled \
+		-Dintrospection=disabled \
+		-Dexamples=disabled \
+		-Dtests=disabled \
+		-Ddoc=disabled \
+		-Dnls=disabled \
+		-Dorc=disabled \
+		. output
+	meson compile -C output
+}
+
+package() {
+	DESTDIR="$pkgdir" meson install --no-rebuild -C output
+}
+
+sha512sums="
+34a66ad2e8186cc9b609495520951c7ca748be450d3b012e67e1af12d7fb915ba3eb75c131e4179829f462bb3554e62e19c01cab75b573e6a17116b3c238847b  gst-plugins-bad-1.28.3.tar.xz
+"

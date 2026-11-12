@@ -1,0 +1,17 @@
+#!/bin/sh
+# n72-video FILE...: play video (and its sound) on the iPod touch 2G.
+# GStreamer picks the hardware decoders (H.264: v4l2slh264dec; MPEG-4 and
+# H.263: v4l2mpeg4dec / v4l2h263dec) and kmssink shows the pictures on the
+# display's video layer (scaled and colour-converted by the controller, over
+# layer 0 and under the launcher's layer). Sound goes to ALSA's default:
+# the built-in output, or a connected Bluetooth speaker.
+# Layer 0 around the picture is cleared to black first (the launcher fills
+# it with the tile's colour while an application starts).
+plane=$(n72-vplane) || exit 1
+dd if=/dev/zero of=/dev/fb0 bs=4096 count=150 2>/dev/null
+# playbin flags: video + audio + native-video (0x43). Its defaults add
+# software colour balance, deinterlacing and subtitle blending, which put
+# every frame through the CPU (86 % here against ~30 %); the volume is
+# ALSA's (or the Bluetooth device's), not a software stage's.
+exec gst-play-1.0 --no-interactive -q --flags=0x43 \
+	--videosink="kmssink driver-name=n72-clcd plane-id=$plane" "$@"
