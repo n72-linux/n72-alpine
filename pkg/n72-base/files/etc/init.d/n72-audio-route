@@ -1,0 +1,15 @@
+#!/sbin/openrc-run
+# The default sound output follows Bluetooth audio (n72-audio-route).
+description="Default ALSA output: Bluetooth speaker/headphones when connected"
+
+command=/usr/sbin/n72-audio-route
+command_background=yes
+pidfile=/run/n72-audio-route.pid
+
+depend() {
+	need bluealsa
+}
+
+stop_post() {
+	rm -f /run/n72-audio.conf /run/n72-audio
+}

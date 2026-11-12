@@ -1,0 +1,44 @@
+#!/bin/sh
+# n72-audio-route [once]: the default ALSA output follows Bluetooth audio.
+# While a speaker or headphones have an A2DP stream from the iPod (a
+# bluez-alsa PCM .../a2dpsrc/sink), /run/n72-audio.conf makes it ALSA's
+# "default" (loaded by /etc/asound.conf) and /run/n72-audio holds what the
+# UI shows and controls:
+#   pcm=/org/bluealsa/...  addr=AA:BB:..  name=...
+# Without one both files are gone: the built-in speaker or earphones again.
+# Run as a service (n72-audio-route): it follows bluealsa's D-Bus signals.
+CONF=/run/n72-audio.conf
+STATE=/run/n72-audio
+
+update() {
+	pcm=$(bluealsa-cli list-pcms 2>/dev/null | grep '/a2dpsrc/sink$' | head -1)
+	if [ -z "$pcm" ]; then
+		rm -f "$CONF" "$STATE"
+		return
+	fi
+	addr=$(echo "$pcm" | sed -n 's|.*/dev_\([0-9A-F_]*\)/.*|\1|p' | tr _ :)
+	[ -f "$STATE" ] && grep -q "^pcm=$pcm\$" "$STATE" && return
+	name=$(bluetoothctl info "$addr" 2>/dev/null | sed -n 's/^[[:space:]]*Alias: //p' | head -1)
+	cat > "$CONF.new" <<EOT
+# written by n72-audio-route: Bluetooth audio is the default output
+defaults.bluealsa.device "$addr"
+defaults.bluealsa.profile "a2dp"
+pcm.!default { type plug slave.pcm "bluealsa" }
+ctl.!default "bluealsa"
+EOT
+	printf 'pcm=%s\naddr=%s\nname=%s\n' "$pcm" "$addr" "${name:-$addr}" > "$STATE.new"
+	mv "$CONF.new" "$CONF"
+	mv "$STATE.new" "$STATE"
+}
+
+update
+[ "$1" = once ] && exit 0
+# bluealsa-cli monitor prints a line per PCM added or removed (and other
+# signals); it ends when bluealsa does, and is started again
+while :; do
+	bluealsa-cli monitor 2>/dev/null | while read -r line; do
+		case "$line" in *PCMAdded*|*PCMRemoved*) update ;; esac
+	done
+	update
+	sleep 2
+done

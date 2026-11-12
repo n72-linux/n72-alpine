@@ -102,7 +102,10 @@ stage_pkg() {	# stage_pkg NAME: fill $STAGE/NAME with the package's files
 		install -m 0644 "$dump/multi-touch-calibration.bin" "$fw/apple/z2-n72-cal.bin"
 		install -m 0644 "$dump/firmware/wifi/4325b0/default.bin" "$fw/brcm/brcmfmac4325-sdio.bin"
 		install -m 0644 "$dump/firmware/wifi/4325b0/bcm94325sdgmdl2.txt" "$fw/brcm/brcmfmac4325-sdio.txt"
-		cp -R "$W/n72-firmware/apple-mbx" "$W/n72-firmware/s5l8720-fmss" "$fw/" ;;
+		cp -R "$W/n72-firmware/apple-mbx" "$W/n72-firmware/s5l8720-fmss" "$fw/"
+		# Bluetooth: Apple's patch for the BCM4325D0 (without it A2DP stalls)
+		python3 -I "$A/tools/bt-patch-from-bluetool.py" \
+			"$dump/system/usr-sbin/BlueTool" "$fw/brcm/BCM.apple,n72.hcd" >/dev/null ;;
 	esac
 	chown -R 0:0 "$d"
 }
@@ -136,7 +139,7 @@ build_packages() {
 		-I "depends:kexec-tools"
 	mkpkg n72-firmware "Firmware for the iPod touch 2G (from this device's iOS; local only)"
 	mkpkg n72-base "iPod touch 2G: services (USB networking, Wi-Fi, zram, clock)" \
-		-I "depends:openrc busybox-extras iproute2-minimal wpa_supplicant wpa_supplicant-openrc iw n72-firmware"
+		-I "depends:openrc busybox-extras iproute2-minimal wpa_supplicant wpa_supplicant-openrc iw alsa-utils n72-firmware"
 	# apk v3 index (signed), under the name apk looks for in a repository
 	mkdir -p "$T/keys" && cp "$OUT/$KEYNAME" "$T/keys/"
 	(cd "$REPO/$ARCH" && apk mkndx --keys-dir "$T/keys" --sign-key "$KEY" -d "n72 local" \
@@ -207,7 +210,7 @@ configure_root() {
 	# services
 	rc_add sysinit devfs dmesg mdev
 	rc_add boot bootmisc hostname hwclock sysctl syslog seedrng localmount loopback n72-zram
-	rc_add default n72-usbnet dropbear n72-wifi n72-clock chronyd dbus bluetooth bluealsa n72-ui local
+	rc_add default n72-usbnet dropbear n72-wifi n72-clock chronyd dbus bluetooth bluealsa n72-audio-route n72-ui local
 	rc_add shutdown killprocs savecache mount-ro
 	sed -i 's/^#\?clock=.*/clock="UTC"/' "$R/etc/conf.d/hwclock"
 	# the system log in RAM (/tmp), not on the flash; a logread ring (-C)
