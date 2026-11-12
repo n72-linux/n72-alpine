@@ -235,6 +235,10 @@ configure_root() {
 	# Alpine's crashes at start-up under OpenRC)
 	sed -i 's/^#AlwaysPairable = false/AlwaysPairable = true/' "$R/etc/bluetooth/main.conf"
 
+	# Files (n72-ui) starts in root's home: the usual folders, the demo clip
+	mkdir -p "$R/root/Videos" "$R/root/Music" "$R/root/Pictures"
+	[ -f "$R/usr/share/n72-ui/demo.mp4" ] && ln -sf /usr/share/n72-ui/demo.mp4 "$R/root/Videos/Demo.mp4"
+
 	# SSH: keys only
 	echo 'DROPBEAR_OPTS="-s"' > "$R/etc/conf.d/dropbear"
 	mkdir -p "$R/etc/dropbear"
