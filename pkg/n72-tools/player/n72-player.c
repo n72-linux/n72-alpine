@@ -677,6 +677,9 @@ static bool sock_open(void)
 	return true;
 }
 
+static void route_read(char *addr, size_t n);
+static void route_apply(const char *addr);
+
 static gboolean on_bus(GstBus *bus, GstMessage *m, gpointer ud)
 {
 	(void)bus;
@@ -690,7 +693,35 @@ static gboolean on_bus(GstBus *bus, GstMessage *m, gpointer ud)
 	case GST_MESSAGE_ERROR: {
 		GError *e = NULL;
 		gchar *dbg = NULL;
+		static gint64 sink_errs_t;
+		static int sink_errs;
 
+		/*
+		 * The sound output went away under the sink (a Bluetooth
+		 * speaker switched off before n72-audio-route has said so):
+		 * the sink again on the output there is now, and the stream
+		 * restarted where it was (the error stopped it); three in ten
+		 * seconds and the player gives up as for any error.
+		 */
+		if (asink && (GST_MESSAGE_SRC(m) == GST_OBJECT(asink) ||
+			      gst_object_has_as_ancestor(GST_MESSAGE_SRC(m), GST_OBJECT(asink)))) {
+			gint64 now = g_get_monotonic_time(), p = pos_ms(FALSE);
+			char addr[32];
+
+			if (now - sink_errs_t > 10 * G_USEC_PER_SEC) {
+				sink_errs_t = now;
+				sink_errs = 0;
+			}
+			if (++sink_errs <= 3) {
+				fprintf(stderr, "n72-player: the sound output failed: again on the current one\n");
+				g_usleep(300000);	/* (n72-audio-route catching up) */
+				route_read(addr, sizeof(addr));
+				route_apply(addr);
+				if (p >= 0)
+					seek_to(p);
+				break;
+			}
+		}
 		gst_message_parse_error(m, &e, &dbg);
 		fprintf(stderr, "n72-player: %s (%s)\n", e ? e->message : "error", dbg ? dbg : "");
 		g_clear_error(&e);
@@ -735,6 +766,66 @@ static GstBusSyncReply on_sync(GstBus *bus, GstMessage *m, gpointer ud)
 		setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 0);
 	}
 	return GST_BUS_PASS;
+}
+
+/*
+ * The sound follows the output as n72-audio-route sets it: a Bluetooth
+ * speaker (/run/n72-audio: addr=) or the built-in card. ALSA reads its
+ * configuration when a device is opened, so a running player stayed on
+ * the output it started with; it now reopens its sink on the new one
+ * (paused for that moment).
+ */
+static char route_addr[32];		/* the Bluetooth device in use, "" built-in */
+
+static void route_read(char *addr, size_t n)
+{
+	char line[128];
+	FILE *f = fopen("/run/n72-audio", "r");
+
+	addr[0] = 0;
+	if (!f)
+		return;
+	while (fgets(line, sizeof(line), f))
+		if (!strncmp(line, "addr=", 5)) {
+			snprintf(addr, n, "%s", line + 5);
+			addr[strcspn(addr, "\n")] = 0;
+		}
+	fclose(f);
+}
+
+static void route_apply(const char *addr)
+{
+	char dev[96];
+	gboolean playing;
+
+	if (!asink || !GST_OBJECT_PARENT(asink))
+		return;
+	snprintf(route_addr, sizeof(route_addr), "%s", addr);
+	if (addr[0])
+		snprintf(dev, sizeof(dev), "bluealsa:DEV=%s,PROFILE=a2dp", addr);
+	else
+		snprintf(dev, sizeof(dev), "plug:n72dmix");	/* (not "default": cached) */
+	fprintf(stderr, "n72-player: sound to %s\n", dev);
+	playing = is_playing() && !ended;
+	gst_element_set_state(pipe_, GST_STATE_PAUSED);
+	gst_element_set_locked_state(asink, TRUE);
+	gst_element_set_state(asink, GST_STATE_NULL);
+	g_object_set(asink, "device", dev, NULL);
+	gst_element_set_locked_state(asink, FALSE);
+	gst_element_sync_state_with_parent(asink);
+	if (playing)
+		gst_element_set_state(pipe_, GST_STATE_PLAYING);
+}
+
+static gboolean route_poll(gpointer ud)
+{
+	char addr[32];
+
+	(void)ud;
+	route_read(addr, sizeof(addr));
+	if (strcmp(addr, route_addr))
+		route_apply(addr);
+	return G_SOURCE_CONTINUE;
 }
 
 static gboolean on_term(gpointer ud)
@@ -1032,6 +1123,8 @@ int main(int argc, char **argv)
 	}
 	gst_bus_add_watch(gst_element_get_bus(pipe_), on_bus, NULL);
 	gst_bus_set_sync_handler(gst_element_get_bus(pipe_), on_sync, NULL, NULL);
+	route_read(route_addr, sizeof(route_addr));	/* (what "default" is now) */
+	g_timeout_add_seconds(1, route_poll, NULL);
 	g_unix_signal_add(SIGTERM, on_term, NULL);
 	g_unix_signal_add(SIGINT, on_term, NULL);
 

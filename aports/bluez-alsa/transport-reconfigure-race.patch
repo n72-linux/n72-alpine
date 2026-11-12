@@ -1,0 +1,31 @@
+--- a/src/ba-transport.c	2026-11-13 03:17:21
++++ b/src/ba-transport.c	2026-11-13 03:17:21
+@@ -760,6 +760,17 @@
+  * Unregister D-Bus interfaces, stop IO threads and release transport. */
+ void ba_transport_destroy(struct ba_transport *t) {
+ 
++	/* Detach the transport from the device at once, even when someone still
++	 * holds a reference to it: BlueZ may configure a new transport with the
++	 * same D-Bus path right away (codec reconfiguration started by us: the
++	 * select-codec call holds a reference while BlueZ clears the old
++	 * configuration and sets the new one), and the new one must not be
++	 * refused as "already configured". */
++	pthread_mutex_lock(&t->d->transports_mutex);
++	if (g_hash_table_lookup(t->d->transports, t->bluez_dbus_path) == t)
++		g_hash_table_steal(t->d->transports, t->bluez_dbus_path);
++	pthread_mutex_unlock(&t->d->transports_mutex);
++
+ 	/* Remove D-Bus interfaces, so no one will access
+ 	 * this transport during the destroy procedure. */
+ 	if (t->profile & BA_TRANSPORT_PROFILE_MASK_A2DP) {
+@@ -806,7 +817,9 @@
+ 	struct ba_device *d = t->d;
+ 
+ 	pthread_mutex_lock(&d->transports_mutex);
+-	if ((ref_count = --t->ref_count) == 0)
++	if ((ref_count = --t->ref_count) == 0 &&
++			/* (unless destroyed already: then a new one may have its path) */
++			g_hash_table_lookup(d->transports, t->bluez_dbus_path) == t)
+ 		/* detach transport from the device */
+ 		g_hash_table_steal(d->transports, t->bluez_dbus_path);
+ 	pthread_mutex_unlock(&d->transports_mutex);
