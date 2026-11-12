@@ -148,7 +148,7 @@ build_packages() {
 WORLD="alpine-base busybox-mdev-openrc busybox-extras iproute2-minimal
 	dropbear dropbear-openrc wpa_supplicant wpa_supplicant-openrc iw
 	chrony chrony-openrc alsa-utils alsa-lib kexec-tools e2fsprogs
-	bluez bluez-openrc dbus dbus-openrc
+	bluez bluez-openrc dbus dbus-openrc bluez-alsa bluez-alsa-openrc bluez-alsa-utils
 	n72-base n72-gles n72-ui n72-tools n72-firmware"
 
 build_root() {
@@ -207,7 +207,7 @@ configure_root() {
 	# services
 	rc_add sysinit devfs dmesg mdev
 	rc_add boot bootmisc hostname hwclock sysctl syslog seedrng localmount loopback n72-zram
-	rc_add default n72-usbnet dropbear n72-wifi n72-clock chronyd dbus bluetooth n72-ui local
+	rc_add default n72-usbnet dropbear n72-wifi n72-clock chronyd dbus bluetooth bluealsa n72-ui local
 	rc_add shutdown killprocs savecache mount-ro
 	sed -i 's/^#\?clock=.*/clock="UTC"/' "$R/etc/conf.d/hwclock"
 	# the system log in RAM (/tmp), not on the flash; a logread ring (-C)
@@ -217,6 +217,19 @@ configure_root() {
 	sed -i 's/^rtcsync/#rtcsync/' "$R/etc/chrony/chrony.conf"
 	# OpenRC: no parallel start (one core), no cgroups (kernel has none)
 	sed -i 's/^#\?rc_cgroup_mode=.*/rc_cgroup_mode="none"/; s/^#\?rc_controller_cgroups=.*/rc_controller_cgroups="NO"/' "$R/etc/rc.conf"
+
+	# Bluetooth: pairable whenever on (n72-ui pairs with bluetoothctl's
+	# no-input agent); A2DP through bluez-alsa
+	sed -i 's/^#AlwaysPairable = false/AlwaysPairable = true/' "$R/etc/bluetooth/main.conf"
+	cat >> "$R/etc/conf.d/bluealsa" <<-'EOF'
+
+	# n72: bluez-alsa 4.3.1 reads past a stack array at start-up (its fdk-aac
+	# version query: LIB_INFO info[16] searched as FDK_MODULE_LAST = 39
+	# entries); with OpenRC's small environment the read runs off the top of
+	# the stack (SIGSEGV). A larger environment keeps it inside. Remove with a
+	# fixed package.
+	export N72_STACK_PAD="$(head -c 1024 /dev/zero | tr '\0' x)"
+	EOF
 
 	# SSH: keys only
 	echo 'DROPBEAR_OPTS="-s"' > "$R/etc/conf.d/dropbear"
