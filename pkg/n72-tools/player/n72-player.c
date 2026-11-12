@@ -601,9 +601,10 @@ static void seek_to(gint64 ms)
 	if (d > 0 && ms > d - 500)
 		ms = d - 500;
 	ended = FALSE;
-	gst_element_seek_simple(pipe_, GST_FORMAT_TIME,
-				GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT | GST_SEEK_FLAG_SNAP_NEAREST,
-				ms * GST_MSECOND);
+	if (!gst_element_seek_simple(pipe_, GST_FORMAT_TIME,
+				     GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT |
+				     GST_SEEK_FLAG_SNAP_NEAREST, ms * GST_MSECOND))
+		fprintf(stderr, "n72-player: seek to %lld ms refused\n", (long long)ms);
 }
 
 static void set_playing(gboolean on)
@@ -881,6 +882,17 @@ static GstElement *decoder_for(const char *uri, gboolean is_audio_src)
 	if (!d)
 		return NULL;
 	g_object_set(d, "uri", uri, NULL);
+	/*
+	 * A network stream is downloaded to a temporary file as it plays
+	 * (queue2's download buffering; the file is unlinked at once), so
+	 * the demuxer reads it at random (pull mode). Streamed (push mode),
+	 * qtdemux cannot seek in fragmented MP4 at all (YouTube's DASH
+	 * streams: "ignoring seek in push mode"); pulling straight from the
+	 * network it scans fragment by fragment, a request each. Seeking back
+	 * is now instant, forward as fast as the download gets there.
+	 */
+	if (g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://"))
+		g_object_set(d, "download", TRUE, NULL);
 	g_signal_connect(d, "pad-added", G_CALLBACK(on_pad), GINT_TO_POINTER(is_audio_src));
 	g_signal_connect(d, "no-more-pads", G_CALLBACK(on_no_more_pads), NULL);
 	g_signal_connect(d, "autoplug-query", G_CALLBACK(on_autoplug_query),
@@ -933,6 +945,10 @@ int main(int argc, char **argv)
 
 	if (argc == 3 && !strcmp(argv[1], "--ctl"))
 		return ctl(argv[2]);
+	/* (before GLib looks it up) the downloads on the flash, not in RAM (/tmp: 128 MB in all) */
+	if (!access("/var/tmp", W_OK))
+		g_setenv("TMPDIR", "/var/tmp", TRUE);
+
 	/* below the launcher: its touch response and animations come first
 	 * (decoding is the hardware's; 200 ms of sound is buffered) */
 	if (setpriority(PRIO_PROCESS, 0, 5))
