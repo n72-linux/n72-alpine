@@ -59,6 +59,9 @@ static char title[128];
 
 static int drm = -1;
 static uint32_t plane_id, crtc_id;
+/* the plane's "rotation" property (the display turns the picture), 0 if none */
+static uint32_t rot_prop;
+static uint64_t rot_set;		/* its value now */
 static int scr_w = 320, scr_h = 480;
 static GMutex show_mx;
 static GstSample *shown;		/* the sample on screen (held while it is) */
@@ -127,6 +130,24 @@ static bool drm_open(void)
 			for (f = 0; p && f < p->count_formats; f++)
 				if (p->formats[f] == DRM_FORMAT_NV12)
 					plane_id = p->plane_id;
+			if (p && plane_id == p->plane_id) {
+				drmModeObjectPropertiesPtr op =
+					drmModeObjectGetProperties(drm, plane_id, DRM_MODE_OBJECT_PLANE);
+				uint32_t q;
+
+				for (q = 0; op && q < op->count_props; q++) {
+					drmModePropertyPtr pp = drmModeGetProperty(drm, op->props[q]);
+
+					if (pp && !strcmp(pp->name, "rotation")) {
+						rot_prop = pp->prop_id;
+						rot_set = op->prop_values[q];
+					}
+					if (pp)
+						drmModeFreeProperty(pp);
+				}
+				if (op)
+					drmModeFreeObjectProperties(op);
+			}
 			if (p)
 				drmModeFreePlane(p);
 		}
@@ -373,7 +394,7 @@ static void show(GstSample *s)
 	GstVideoInfo vi;
 	GstBuffer *b;
 	uint32_t fb = 0;
-	int w, h, pw, ph, r = rot, dw, dh;
+	int w, h, pw, ph, r = rot, dw, dh, sw = 0, sh = 0;
 
 	g_mutex_lock(&show_mx);
 	if (!s)
@@ -387,6 +408,36 @@ static void show(GstSample *s)
 	b = gst_sample_get_buffer(s);
 	w = GST_VIDEO_INFO_WIDTH(&vi);
 	h = GST_VIDEO_INFO_HEIGHT(&vi);
+	if (rot_prop) {
+		/*
+		 * The display turns it (the video plane's rotation: DRM's 90 is
+		 * counter-clockwise, as LVGL's 90 puts the top at the panel's
+		 * left): the decoder's buffer as it is, as upright.
+		 */
+		uint64_t want = r == 90 ? DRM_MODE_ROTATE_90 : r == 270 ? DRM_MODE_ROTATE_270
+								    : DRM_MODE_ROTATE_0;
+
+		if (want != rot_set &&
+		    !drmModeObjectSetProperty(drm, plane_id, DRM_MODE_OBJECT_PLANE, rot_prop, want))
+			rot_set = want;
+		if (want != rot_set)
+			goto cpu;
+		fb = import_fb(b, &vi);
+		if (fb) {
+			pw = r ? h : w;		/* as it lies on the panel */
+			ph = r ? w : h;
+			sw = w;			/* the buffer's own */
+			sh = h;
+			goto place;
+		}
+		if (r)
+			goto cpu;
+	}
+cpu:
+	if (rot_prop && rot_set != DRM_MODE_ROTATE_0 &&
+	    !drmModeObjectSetProperty(drm, plane_id, DRM_MODE_OBJECT_PLANE, rot_prop,
+				      DRM_MODE_ROTATE_0))
+		rot_set = DRM_MODE_ROTATE_0;	/* (the turn below is ours) */
 	if (r && (w & 3 || h & 3))
 		r = 0;		/* (sizes the block turn cannot take: upright) */
 	if (r) {
@@ -470,6 +521,7 @@ static void show(GstSample *s)
 		g_mutex_unlock(&show_mx);
 		return;
 	}
+place:
 	/* as large as fits, centred (square pixels) */
 	if ((int64_t)pw * scr_h > (int64_t)ph * scr_w) {
 		dw = scr_w;
@@ -478,8 +530,12 @@ static void show(GstSample *s)
 		dh = scr_h;
 		dw = (int)((int64_t)pw * scr_h / ph) & ~1;
 	}
+	if (!sw) {
+		sw = pw;
+		sh = ph;
+	}
 	if (drmModeSetPlane(drm, plane_id, crtc_id, fb, 0, (scr_w - dw) / 2, (scr_h - dh) / 2,
-			    dw, dh, 0, 0, (uint32_t)pw << 16, (uint32_t)ph << 16))
+			    dw, dh, 0, 0, (uint32_t)sw << 16, (uint32_t)sh << 16))
 		fprintf(stderr, "n72-player: set plane: %s\n", strerror(errno));
 	/* the update has been taken: the picture before is free */
 	if (shown && shown != s)
