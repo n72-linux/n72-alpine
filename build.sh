@@ -127,7 +127,7 @@ build_packages() {
 	fi
 	openssl rsa -in "$KEY" -pubout -out "$OUT/$KEYNAME" 2>/dev/null
 	mkdir -p "$REPO/$ARCH"
-	rm -f "$REPO/$ARCH"/*.apk
+	rm -f "$REPO/$ARCH"/n72-*.apk	# (aports/ builds stay: build-aport.sh)
 	say "packages $VERSION"
 	mkpkg n72-gles "OpenGL ES 1.1, EGL and GBM on the N72's PowerVR MBX Lite" \
 		-I "provides:so:libEGL.so.1=1 so:libGLESv1_CM.so.1=1 so:libgbm.so.1=1 so:libn72gles.so.1=1" \
@@ -222,17 +222,9 @@ configure_root() {
 	sed -i 's/^#\?rc_cgroup_mode=.*/rc_cgroup_mode="none"/; s/^#\?rc_controller_cgroups=.*/rc_controller_cgroups="NO"/' "$R/etc/rc.conf"
 
 	# Bluetooth: pairable whenever on (n72-ui pairs with bluetoothctl's
-	# no-input agent); A2DP through bluez-alsa
+	# no-input agent); A2DP through bluez-alsa (our build, aports/bluez-alsa:
+	# Alpine's crashes at start-up under OpenRC)
 	sed -i 's/^#AlwaysPairable = false/AlwaysPairable = true/' "$R/etc/bluetooth/main.conf"
-	cat >> "$R/etc/conf.d/bluealsa" <<-'EOF'
-
-	# n72: bluez-alsa 4.3.1 reads past a stack array at start-up (its fdk-aac
-	# version query: LIB_INFO info[16] searched as FDK_MODULE_LAST = 39
-	# entries); with OpenRC's small environment the read runs off the top of
-	# the stack (SIGSEGV). A larger environment keeps it inside. Remove with a
-	# fixed package.
-	export N72_STACK_PAD="$(head -c 1024 /dev/zero | tr '\0' x)"
-	EOF
 
 	# SSH: keys only
 	echo 'DROPBEAR_OPTS="-s"' > "$R/etc/conf.d/dropbear"
