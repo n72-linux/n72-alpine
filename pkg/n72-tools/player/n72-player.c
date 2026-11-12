@@ -33,6 +33,9 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -50,6 +53,7 @@
 #define SOCK_NAME "n72-player"
 
 static GstElement *pipe_;
+static GstElement *asink, *adec;	/* ALSA's sink; the --audio stream's decoder */
 static GMainLoop *loop;
 static gboolean ended;
 static volatile int rot;		/* 0, 90, 270 */
@@ -699,6 +703,39 @@ static gboolean on_bus(GstBus *bus, GstMessage *m, gpointer ud)
 	return TRUE;
 }
 
+/*
+ * Each streaming thread says it has started (stream-status ENTER, posted
+ * from the thread itself: the sync handler runs in it). The player runs
+ * at nice 5, below the launcher; but sound must not run dry when the
+ * launcher is busy (the crackles): the thread feeding ALSA gets a low
+ * real-time priority (it does little: ~5 % of the CPU), and the separate
+ * sound stream's decoding normal priority. Pictures and the network stay
+ * below the launcher.
+ */
+static GstBusSyncReply on_sync(GstBus *bus, GstMessage *m, gpointer ud)
+{
+	GstStreamStatusType type;
+	GstElement *owner = NULL;
+
+	(void)bus;
+	(void)ud;
+	if (GST_MESSAGE_TYPE(m) != GST_MESSAGE_STREAM_STATUS)
+		return GST_BUS_PASS;
+	gst_message_parse_stream_status(m, &type, &owner);
+	if (type != GST_STREAM_STATUS_TYPE_ENTER || !owner)
+		return GST_BUS_PASS;
+	if (owner == asink) {
+		struct sched_param sp = { .sched_priority = 5 };
+
+		if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp))
+			setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -5);
+	} else if (adec && (owner == adec || gst_object_has_as_ancestor(GST_OBJECT(owner),
+									  GST_OBJECT(adec)))) {
+		setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 0);
+	}
+	return GST_BUS_PASS;
+}
+
 static gboolean on_term(gpointer ud)
 {
 	(void)ud;
@@ -767,6 +804,7 @@ static GstElement *audio_branch(void)
 		sk = gst_element_factory_make("autoaudiosink", NULL);
 	if (!cv || !rs || !sk)
 		return NULL;
+	asink = sk;
 	gst_bin_add_many(GST_BIN(b), cv, rs, sk, NULL);
 	gst_element_link_many(cv, rs, sk, NULL);
 	p = gst_element_get_static_pad(cv, "sink");
@@ -970,13 +1008,14 @@ int main(int argc, char **argv)
 		GstElement *d;
 
 		uri = to_uri(audio);
-		d = decoder_for(uri, TRUE);
+		d = adec = decoder_for(uri, TRUE);
 		g_free(uri);
 		if (!d)
 			return 1;
 		gst_bin_add(GST_BIN(pipe_), d);
 	}
 	gst_bus_add_watch(gst_element_get_bus(pipe_), on_bus, NULL);
+	gst_bus_set_sync_handler(gst_element_get_bus(pipe_), on_sync, NULL, NULL);
 	g_unix_signal_add(SIGTERM, on_term, NULL);
 	g_unix_signal_add(SIGINT, on_term, NULL);
 
