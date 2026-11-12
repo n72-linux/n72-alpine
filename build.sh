@@ -8,13 +8,17 @@
 #   docker run --rm --privileged n72-alpine n72-binfmt      # once per Docker VM boot
 #   docker run --rm -v ~/n72-linux:/work n72-alpine bash n72-alpine/build.sh [STEPS]
 #
-# STEPS (default: all): programs packages root image
+# STEPS (default: all): programs packages root image initramfs itb
 #   programs  n72-gles, n72-ui and the device tools for armhf (musl, hard float)
 #   packages  n72-base n72-gles n72-ui n72-tools n72-firmware -> alpine-work/repo/armhf
 #   root      Alpine + our packages + this iPod's settings (in the container)
 #   image     ext4 of IMG_MIB (the size of linux.img on iOS), its install stream
 #             -> alpine-work/linux-root-alpine.strm.gz, and the tree as
 #             alpine-work/rootfs-alpine.tar.gz
+#   initramfs the RAM root: finds linux.img and switch_roots to it, or stays
+#             as a rescue system (USB telnet + SSH) -> alpine-work/initramfs-alpine.cpio.gz
+#   itb       U-Boot FIT image: the Alpine-built kernel (linux-build-alpine),
+#             the N72 device tree and the initramfs -> alpine-work/n72-alpine.itb
 #
 # Private inputs, beside the source trees and never in git: n72-apk-key.rsa
 # (made on first use), n72-dropbear-host-key, n72-authorized_keys,
@@ -38,7 +42,7 @@ STAGE="$T/stage"
 ROOT="$T/root"
 KEY="$W/n72-apk-key.rsa"
 KEYNAME=n72-local.rsa.pub
-STEPS="${*:-programs packages root image}"
+STEPS="${*:-programs packages root image initramfs itb}"
 VERSION="0.$(date -u +%Y%m%d).$((10#$(date -u +%H%M)))"
 
 say() { printf '\n== %s\n' "$*"; }
@@ -252,8 +256,63 @@ build_image() {
 	ls -l "$OUT/linux-root-alpine.strm.gz" "$OUT/rootfs-alpine.tar.gz"
 }
 
+# --------------------------------------------------------------- initramfs
+build_initramfs() {
+	say "initramfs (rescue system)"
+	local I="$T/initramfs"
+	rm -rf "$I"; mkdir -p "$I/etc/apk/keys"
+	cp /usr/share/apk/keys/$ARCH/*.pub "$I/etc/apk/keys/"
+	echo "$ARCH" > "$I/etc/apk/arch"
+	apk add -q -U --root "$I" --arch "$ARCH" --initdb --keys-dir "$I/etc/apk/keys" \
+		--repository "https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_VER/main" \
+		--repository "https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_VER/community" \
+		busybox busybox-extras dropbear kexec-tools
+	# no package database in RAM: this is not a system to apk add to
+	rm -rf "$I/etc/apk" "$I/lib/apk" "$I/var/cache" "$I/usr/share/apk" "$I/usr/share/man"
+	cp -a "$A/initramfs/." "$I/"
+	mkdir -p "$I/proc" "$I/sys" "$I/dev" "$I/tmp" "$I/run" "$I/root" "$I/mnt" "$I/newroot"
+	install -m 0755 "$TOOLS_OUT/n72-img" "$I/usr/bin/n72-img"
+	install -m 0755 "$A/pkg/n72-tools/files/usr/sbin/n72-kexec" "$I/usr/sbin/n72-kexec"
+	# firmware the kernel loads before the switch (touch, NAND sequencer, MBX, Wi-Fi)
+	stage_pkg n72-firmware
+	cp -a "$STAGE/n72-firmware/lib/firmware" "$I/lib/"
+	echo "root:x:0:0:root:/root:/bin/sh" > "$I/etc/passwd"
+	echo "root:x:0:" > "$I/etc/group"
+	echo "/bin/sh" > "$I/etc/shells"
+	mkdir -p "$I/etc/dropbear"
+	[ -f "$W/n72-dropbear-host-key" ] &&
+		install -m 0600 "$W/n72-dropbear-host-key" "$I/etc/dropbear/dropbear_ed25519_host_key"
+	if [ -f "$W/n72-authorized_keys" ]; then
+		install -d -m 0700 "$I/root/.ssh"
+		install -m 0600 "$W/n72-authorized_keys" "$I/root/.ssh/authorized_keys"
+	fi
+	chown -R 0:0 "$I"
+	(cd "$I" && find . | cpio -o -H newc --quiet | gzip -9) > "$OUT/initramfs-alpine.cpio.gz"
+	echo "$(du -sh "$I" | cut -f1) -> $(stat -c %s "$OUT/initramfs-alpine.cpio.gz") bytes"
+}
+
+# --------------------------------------------------------------------- itb
+build_itb() {
+	say "itb"
+	local K="$W/linux-build-alpine/arch/arm/boot" D="$T/itb"
+	[ -f "$K/zImage" ] || { echo "no $K/zImage: build the kernel first"; exit 1; }
+	rm -rf "$D"; mkdir -p "$D"
+	cp "$K/zImage" "$D/zImage-n72"
+	cp "$K/dts/samsung/s5l8720-n72.dtb" "$D/s5l8720-n72.dtb"
+	cp "$OUT/initramfs-alpine.cpio.gz" "$D/initramfs-n72.cpio.gz"
+	cp "$W/linux-s5l87xx/freemyipod/kernel_fdt_n72.its" "$D/"
+	(cd "$D" && mkimage -f kernel_fdt_n72.its "$OUT/n72-alpine.itb" >/dev/null)
+	local n; n=$(stat -c %s "$OUT/n72-alpine.itb")
+	echo "n72-alpine.itb: $n bytes (U-Boot's DFU limit: 16777216)"
+	[ "$n" -lt 16777216 ] || { echo "too big for DFU"; exit 1; }
+	# what n72-kexec fetches, beside the itb
+	cp "$D/zImage-n72" "$D/s5l8720-n72.dtb" "$OUT/"
+}
+
 has_step programs && build_programs
 has_step packages && build_packages
 has_step root && build_root
 has_step image && build_image
+has_step initramfs && build_initramfs
+has_step itb && build_itb
 true

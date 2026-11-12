@@ -28,6 +28,10 @@ Output in `alpine-work/`: `repo/armhf/` (packages + APKINDEX),
 
 ## Boot
 
-The initramfs is unchanged: it attaches linux.img and `switch_root`s to its
-`/sbin/init` (busybox init -> OpenRC). `ramroot` on the kernel command line
-keeps the RAM root as the rescue system.
+`n72-alpine.itb` (Alpine-built kernel + N72 device tree + initramfs, 6.5 MB)
+is what U-Boot takes over DFU. The initramfs (`initramfs/`, Alpine's
+busybox, dropbear, kexec-tools, n72-img and the firmware) attaches linux.img
+and `switch_root`s to its `/sbin/init` (busybox init -> OpenRC). `ramroot` on
+the kernel command line, no image, or a failure keeps the RAM root: a rescue
+system with telnet and SSH on usb0 (192.168.7.2) and nothing else, from
+which `n72-img install` can rewrite linux.img.

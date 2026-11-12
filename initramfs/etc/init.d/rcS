@@ -1,0 +1,15 @@
+#!/bin/sh
+# Rescue system (RAM root): USB networking with telnet and SSH, nothing else.
+mountpoint -q /proc || mount -t proc proc /proc
+mountpoint -q /sys || mount -t sysfs sysfs /sys
+mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mkdir -p /dev/pts /run /tmp
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /run
+echo "iPod touch (2nd generation) (N72) - Linux $(uname -r) - rescue system (RAM)" | tee /dev/tty1
+(
+	while ! ifconfig usb0 192.168.7.2 netmask 255.255.255.0 up 2>/dev/null; do sleep 1; done
+	echo "usb0 up at 192.168.7.2 (host: 192.168.7.1)" | tee /dev/tty1
+	telnetd -l /bin/sh
+) &
+dropbear -R -s

@@ -1,0 +1,28 @@
+#!/bin/sh
+# Mount Linux's image as /newroot. The FTL's disks appear a few seconds
+# after boot (the map is rebuilt by scanning when iOS did not shut down).
+say() { echo "rootimg: $*" > /dev/kmsg; }
+n=0
+while [ ! -b /dev/nanddata ] && [ $n -lt 60 ]; do usleep 500000; n=$((n+1)); done
+[ -b /dev/nanddata ] || { say "no nanddata disk"; exit 1; }
+mkdir -p /mnt/data /newroot
+mount -t hfsplus -o ro,force /dev/nanddata /mnt/data 2>/dev/null ||
+	{ say "iOS's data volume does not mount"; exit 1; }
+if [ ! -f /mnt/data/linux.img ]; then
+	umount /mnt/data
+	say "no linux.img on iOS's data volume: staying in RAM"
+	exit 1
+fi
+out=$(n72-img attach -w /mnt/data/linux.img 2>&1); r=$?
+umount /mnt/data
+say "$out"
+[ $r = 0 ] || exit 1
+mount -t ext4 -o noatime,commit=15,errors=remount-ro /dev/nandlinux /newroot ||
+	{ say "the image does not mount"; exit 1; }
+if [ ! -x /newroot/sbin/init ] && [ ! -L /newroot/sbin/init ]; then
+	umount /newroot
+	say "the image has no /sbin/init"
+	exit 1
+fi
+say "root is /dev/nandlinux ($(cat /newroot/etc/n72-rootimg 2>/dev/null))"
+exit 0

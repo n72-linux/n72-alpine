@@ -1,0 +1,16 @@
+#!/bin/sh
+# Linux's root is its image on the NAND (linux.img on the data volume) when
+# present. "ramroot" on the kernel command line, no image, or any failure
+# leaves this RAM file system as the root: a rescue system with SSH and
+# telnet over USB (192.168.7.2).
+export PATH=/sbin:/usr/sbin:/bin:/usr/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+if ! grep -qw ramroot /proc/cmdline && /sbin/n72-rootimg; then
+	mount -o move /dev /newroot/dev
+	mount -o move /sys /newroot/sys
+	mount -o move /proc /newroot/proc
+	exec switch_root /newroot /sbin/init
+fi
+exec /sbin/init
