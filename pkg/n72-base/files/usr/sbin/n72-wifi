@@ -10,11 +10,14 @@ drv=/sys/bus/platform/drivers/s5l8900-sdio
 conf=/etc/wpa_supplicant/wpa_supplicant.conf
 
 tune() {
-	# The card's interrupt delivers frames; brcmfmac's poll stays as a safety
-	# net: 10 ms while frames flow, 250 ms idle, bus may sleep when idle.
+	# The card's interrupt delivers every frame, so brcmfmac does not poll:
+	# its watchdog only times the bus's idle sleep, at 250 ms. A kernel whose
+	# SDIO host has no card_irqs yet loses ~3 % of the interrupts and keeps
+	# the poll as a safety net (10 ms while frames flow, 250 ms idle).
 	p=/sys/module/brcmfmac/parameters
 	if [ -w $p/sdio_poll_idle_ms ]; then
-		echo 1 > $p/sdio_idle; echo 1 > $p/sdio_poll; echo 250 > $p/sdio_poll_idle_ms
+		poll=1; [ -e /sys/bus/platform/devices/$host/card_irqs ] && poll=0
+		echo 1 > $p/sdio_idle; echo $poll > $p/sdio_poll; echo 250 > $p/sdio_poll_idle_ms
 		# as iOS: the chip's clock stays requested for 1 s after the last frame
 		[ -w $p/sdio_idle_ms ] && echo 1000 > $p/sdio_idle_ms
 	elif [ -w $p/sdio_poll ]; then	# older kernel: no slow poll, keep the fast one
