@@ -1,0 +1,17 @@
+# browser phase 0 corpus: light, medium and JavaScript-heavy sites
+https://en.m.wikipedia.org/wiki/IPod_Touch
+https://en.wikipedia.org/wiki/IPod_Touch
+https://news.ycombinator.com/
+https://lite.duckduckgo.com/lite/?q=ipod+touch
+https://html.duckduckgo.com/html/?q=ipod+touch
+https://text.npr.org/
+https://lite.cnn.com/
+https://www.bbc.com/news
+https://www.theguardian.com/international
+https://old.reddit.com/r/ipod/
+https://www.reddit.com/r/ipod/
+https://github.com/netsurf-browser/netsurf
+https://stackoverflow.com/questions
+https://www.google.com/search?q=ipod+touch
+https://www.amazon.com/
+https://www.youtube.com/

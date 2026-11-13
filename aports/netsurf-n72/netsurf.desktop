@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=NetSurf
+Comment=Web browser (phase 0 test build)
+Exec=netsurf-fb -f linux -w 320 -h 480 -b 32 https://en.m.wikipedia.org/
+Categories=Network;WebBrowser;
+X-N72-Icon=web
+X-N72-Color=#3B6EA5

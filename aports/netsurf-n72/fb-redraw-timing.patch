@@ -1,0 +1,42 @@
+--- a/netsurf/frontends/framebuffer/gui.c	2026-11-14 01:33:58
++++ b/netsurf/frontends/framebuffer/gui.c	2026-11-14 01:33:58
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include <stdint.h>
++#include <time.h>
+ #include <limits.h>
+ #include <getopt.h>
+ #include <assert.h>
+@@ -376,10 +377,27 @@
+ 	clip.x1 = bwidget->redraw_box.x1;
+ 	clip.y1 = bwidget->redraw_box.y1;
+ 
+-	browser_window_redraw(bw,
+-			x - bwidget->scrollx,
+-			y - bwidget->scrolly,
+-			&clip, &ctx);
++	{
++		/* N72 phase 0: N72_NS_TIMING=1 prints each content redraw's time */
++		static int timing = -1;
++		struct timespec t0, t1;
++
++		if (timing < 0)
++			timing = getenv("N72_NS_TIMING") != NULL;
++		if (timing)
++			clock_gettime(CLOCK_MONOTONIC, &t0);
++		browser_window_redraw(bw,
++				x - bwidget->scrollx,
++				y - bwidget->scrolly,
++				&clip, &ctx);
++		if (timing) {
++			clock_gettime(CLOCK_MONOTONIC, &t1);
++			fprintf(stderr, "N72T redraw %dx%d %.2f ms\n",
++				clip.x1 - clip.x0, clip.y1 - clip.y0,
++				(t1.tv_sec - t0.tv_sec) * 1e3 +
++				(t1.tv_nsec - t0.tv_nsec) / 1e6);
++		}
++	}
+ 
+ 	if (fbtk_get_caret(widget, &caret_x, &caret_y, &caret_h)) {
+ 		/* This widget has caret, so render it */
