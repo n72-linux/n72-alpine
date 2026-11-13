@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Browser
+Comment=Web browser (NetSurf)
+Exec=netsurf-n72
+Categories=Network;WebBrowser;
+X-N72-Icon=web
+X-N72-Color=#3B6EA5

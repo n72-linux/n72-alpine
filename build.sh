@@ -10,7 +10,7 @@
 #
 # STEPS (default: all): programs packages root image initramfs itb
 #   programs  n72-gles, n72-ui and the device tools for armhf (musl, hard float)
-#   packages  n72-base n72-gles n72-ui n72-tools n72-firmware -> alpine-work/repo/armhf
+#   packages  n72-base n72-gles n72-ui n72-tools n72-firmware n72-browser -> alpine-work/repo/armhf
 #   root      Alpine + our packages + this iPod's settings (in the container)
 #   image     ext4 of IMG_MIB (the size of linux.img on iOS), its install stream
 #             -> alpine-work/linux-root-alpine.strm.gz, and the tree as
@@ -123,6 +123,11 @@ stage_pkg() {	# stage_pkg NAME: fill $STAGE/NAME with the package's files
 		[ -f "$W/n72-ramboot/tools/video/demo.mp4" ] &&
 			install -m 0644 "$W/n72-ramboot/tools/video/demo.mp4" "$d/usr/share/n72-ui/demo.mp4"
 		;;
+	n72-browser)
+		# n72-browser/build.sh (run first) cross-builds it: NetSurf + our front end
+		[ -x "$W/n72-browser-build/out/n72/usr/bin/netsurf-n72" ] ||
+			{ echo "no browser build: sh n72-browser/build.sh"; exit 1; }
+		cp -a "$W/n72-browser-build/out/n72/." "$d/" ;;
 	n72-tools)
 		mkdir -p "$d/usr/bin"
 		install -m 0755 "$TOOLS_OUT"/* "$d/usr/bin/"
@@ -173,6 +178,8 @@ build_packages() {
 		-I "depends:openrc n72-tools n72-yt gst-plugins-bad>=1.28.3-r51"
 	mkpkg n72-tools "iPod touch 2G tools: video player, decoder and display tests, audio, NAND image" \
 		-I "depends:kexec-tools gstreamer libdrm gst-plugins-base gst-plugins-good gst-plugins-bad"
+	mkpkg n72-browser "Web browser for the iPod touch 2G (NetSurf with a touch front end)" \
+		-I "depends:libcurl libpng libjpeg-turbo libwebp expat freetype font-dejavu ca-certificates-bundle"
 	mkpkg n72-firmware "Firmware for the iPod touch 2G (from this device's iOS; local only)"
 	mkpkg n72-base "iPod touch 2G: services (USB networking, Wi-Fi, zram, clock)" \
 		-I "depends:openrc busybox-extras iproute2-minimal wpa_supplicant wpa_supplicant-openrc iw alsa-utils n72-firmware"
@@ -191,7 +198,7 @@ WORLD="alpine-base busybox-mdev-openrc busybox-extras iproute2-minimal
 	dropbear dropbear-openrc wpa_supplicant wpa_supplicant-openrc iw
 	chrony chrony-openrc alsa-utils alsa-lib kexec-tools e2fsprogs
 	bluez bluez-openrc dbus dbus-openrc bluez-alsa bluez-alsa-openrc bluez-alsa-utils
-	n72-base n72-gles n72-ui n72-tools n72-firmware"
+	n72-base n72-gles n72-ui n72-tools n72-firmware n72-browser"
 
 build_root() {
 	say "root: Alpine $ALPINE_VER $ARCH"
