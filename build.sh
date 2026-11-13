@@ -228,8 +228,10 @@ configure_root() {
 	cat > "$R/etc/fstab" <<-'EOF'
 	# The root is linux.img on iOS's data volume, attached and mounted by the
 	# initramfs (/dev/nandlinux); no fsck while it is mounted.
+	# /tmp is capped at 16 MiB: the tmpfs default is half of the 113 MiB of
+	# RAM, and filling it starved the device into a hang.
 	/dev/nandlinux	/	ext4	noatime,commit=15,errors=remount-ro	0 0
-	tmpfs		/tmp	tmpfs	mode=1777,nosuid,nodev			0 0
+	tmpfs		/tmp	tmpfs	mode=1777,nosuid,nodev,size=16m		0 0
 	EOF
 	# root shells on the screen's console and the dock UART, as before
 	cat > "$R/etc/inittab" <<-'EOF'
