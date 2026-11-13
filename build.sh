@@ -179,7 +179,7 @@ build_packages() {
 	mkpkg n72-tools "iPod touch 2G tools: video player, decoder and display tests, audio, NAND image" \
 		-I "depends:kexec-tools gstreamer libdrm gst-plugins-base gst-plugins-good gst-plugins-bad"
 	mkpkg n72-browser "Web browser for the iPod touch 2G (NetSurf with a touch front end)" \
-		-I "depends:libcurl libpng libjpeg-turbo libwebp expat freetype font-dejavu ca-certificates-bundle"
+		-I "depends:libcurl libpng libjpeg-turbo libwebp expat freetype font-dejavu ca-certificates-bundle curl"
 	mkpkg n72-firmware "Firmware for the iPod touch 2G (from this device's iOS; local only)"
 	mkpkg n72-base "iPod touch 2G: services (USB networking, Wi-Fi, zram, clock)" \
 		-I "depends:openrc busybox-extras iproute2-minimal wpa_supplicant wpa_supplicant-openrc iw alsa-utils n72-firmware"
