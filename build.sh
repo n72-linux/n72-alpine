@@ -119,7 +119,9 @@ stage_pkg() {	# stage_pkg NAME: fill $STAGE/NAME with the package's files
 	n72-ui)
 		install -Dm 0755 "$W/n72-ui-build/n72-ui" "$d/usr/bin/n72-ui"
 		mkdir -p "$d/usr/share/n72-ui/apps"
-		install -m 0644 "$W"/n72-ui/apps/*.app "$d/usr/share/n72-ui/apps/"
+		for f in "$W"/n72-ui/apps/*.app; do	# (built-in manifests, if any)
+			[ -f "$f" ] && install -m 0644 "$f" "$d/usr/share/n72-ui/apps/"
+		done
 		# a demo clip for Files (root/Videos/Demo.mp4), if there is one (not in git): MP4, for
 		# n72-video (a raw .h264 stream has no timing)
 		[ -f "$W/n72-ramboot/tools/video/demo.mp4" ] &&
