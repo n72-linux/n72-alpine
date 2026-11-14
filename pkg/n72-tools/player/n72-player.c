@@ -936,7 +936,11 @@ static void on_pad(GstElement *dec, GstPad *pad, gpointer ud)
 	gst_caps_unref(c);
 }
 
-/* audioconvert ! audioresample ! autoaudiosink (ALSA's default) */
+/*
+ * audioconvert ! audioresample ! alsasink on n72out (the active output in its
+ * own format): a source at another rate is resampled once, here, instead of
+ * by ALSA's linear plug.
+ */
 static GstElement *audio_branch(void)
 {
 	GstElement *b = gst_bin_new("audio"), *cv, *rs, *sk;
@@ -945,13 +949,14 @@ static GstElement *audio_branch(void)
 	cv = gst_element_factory_make("audioconvert", NULL);
 	rs = gst_element_factory_make("audioresample", NULL);
 	/*
-	 * ALSA's default (the built-in output, or a Bluetooth speaker), with
+	 * The built-in output or a Bluetooth speaker (n72out), with
 	 * 200 ms of buffer: the player runs below the launcher (nice 5), and a
 	 * launcher animation may hold the CPU for a few frames.
 	 */
 	sk = gst_element_factory_make("alsasink", NULL);
 	if (sk)
-		g_object_set(sk, "buffer-time", (gint64)200000, "latency-time", (gint64)20000, NULL);
+		g_object_set(sk, "device", "n72out", "buffer-time", (gint64)200000,
+			     "latency-time", (gint64)20000, NULL);
 	else
 		sk = gst_element_factory_make("autoaudiosink", NULL);
 	if (!cv || !rs || !sk)

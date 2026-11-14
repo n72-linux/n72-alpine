@@ -24,6 +24,7 @@ update() {
 defaults.bluealsa.device "$addr"
 defaults.bluealsa.profile "a2dp"
 pcm.!default { type plug slave.pcm "bluealsa" }
+pcm.!n72out { type empty slave.pcm "bluealsa" }
 ctl.!default "bluealsa"
 EOT
 	printf 'pcm=%s\naddr=%s\nname=%s\n' "$pcm" "$addr" "${name:-$addr}" > "$STATE.new"
