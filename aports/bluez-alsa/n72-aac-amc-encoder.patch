@@ -13,8 +13,8 @@ diff -Nru a/src/Makefile.am b/src/Makefile.am
  if ENABLE_APTX
 diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
 --- a/src/a2dp-aac-amc.c	1970-01-01 05:30:00
-+++ b/src/a2dp-aac-amc.c	2026-11-14 19:20:12
-@@ -0,0 +1,265 @@
++++ b/src/a2dp-aac-amc.c	2026-11-14 21:40:16
+@@ -0,0 +1,293 @@
 +/*
 + * n72: A2DP AAC-LC encoding on the iPod touch 2G's AMC audio coprocessor
 + * (/dev/amc, the s5l8720-amc kernel driver) instead of fdk-aac on the CPU.
@@ -122,9 +122,17 @@ diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
 +	return 0;
 +}
 +
++/*
++ * -1: not for the coprocessor, or it gave way mid-stream (an HE-AAC or
++ * ALAC decode has it now): the caller goes on with FDK-AAC; 0: done.
++ * The caller has disabled cancellation already.
++ */
 +int a2dp_aac_amc_enc_thread(struct ba_transport_pcm *t_pcm) {
 +
 +	if (!a2dp_aac_amc_available())
++		return -1;
++	/* amc-latm.h writes audioMuxVersion 0 and 1 */
++	if (config.aac_latm_version > 1)
 +		return -1;
 +
 +	struct ba_transport *t = t_pcm->t;
@@ -158,7 +166,10 @@ diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
 +	info("AAC: encoding on the AMC coprocessor: %u Hz, %u ch, %u bit/s",
 +			samplerate, channels, bitrate);
 +
-+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
++	bool fallback = false;	/* the coprocessor went: FDK-AAC from here */
++	bool have_pcm = false;
++	unsigned int failures = 0;
++
 +	pthread_cleanup_push(PTHREAD_CLEANUP(ba_transport_pcm_thread_cleanup), t_pcm);
 +	pthread_cleanup_push(PTHREAD_CLEANUP(amc_close), &fd);
 +
@@ -193,7 +204,11 @@ diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
 +		case -1:
 +			if (errno == ESTALE) {
 +				/* drain: the encoder's delay out with three blocks of silence */
-+				flush = true;
++				flush = have_pcm;
++				if (!flush) {
++					ffb_rewind(&pcm);
++					continue;
++				}
 +				break;
 +			}
 +			error("PCM poll and read error: %s", strerror(errno));
@@ -201,6 +216,8 @@ diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
 +		case 0:
 +			ba_transport_stop_if_no_clients(t);
 +			continue;
++		default:
++			have_pcm = true;
 +		}
 +
 +		if (flush) {
@@ -235,14 +252,24 @@ diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
 +				.sizes = (uintptr_t)sizes,
 +			};
 +			if (ioctl(fd, AMC_IOC_ENCODE, &e) == -1 || e.error != 0) {
-+				error("AAC: AMC encoder failed (%s, code %d): restarting it",
-+						e.error ? "bitstream" : strerror(errno), e.error);
-+				if (amc_start(fd, samplerate, channels, bitrate) == -1) {
-+					error("AAC: AMC encoder restart failed: %s", strerror(errno));
++				if (e.error == 0 && errno == EBUSY) {
++					info("AAC: the AMC decodes a stream the CPU cannot: encoding with FDK-AAC");
++					fallback = true;
 +					goto fail;
 +				}
++				/* once in a row it may restart; twice, FDK-AAC takes over */
++				if (++failures > 1 || amc_start(fd, samplerate, channels, bitrate) == -1) {
++					error("AAC: AMC encoder failed (%s, code %d): encoding with FDK-AAC",
++							e.error ? "bitstream" : strerror(errno), e.error);
++					fallback = true;
++					goto fail;
++				}
++				error("AAC: AMC encoder failed (%s, code %d): restarted it",
++						e.error ? "bitstream" : strerror(errno), e.error);
 +				e.blocks_done = n;	/* those frames are lost */
 +				e.packets = 0;
++			} else {
++				failures = 0;
 +			}
 +
 +			const uint8_t *p = au;
@@ -272,17 +299,18 @@ diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
 +	}
 +
 +fail:
-+	debug_transport_pcm_thread_loop(t_pcm, "EXIT");
++	debug_transport_pcm_thread_loop(t_pcm, fallback ? "TO FDK-AAC" : "EXIT");
 +fail_ffb:
 +	pthread_cleanup_pop(1);
 +	pthread_cleanup_pop(1);
 +	pthread_cleanup_pop(1);
-+	pthread_cleanup_pop(1);
-+	return 0;
++	/* going on with FDK-AAC: the transport stays */
++	pthread_cleanup_pop(!fallback);
++	return fallback ? -1 : 0;
 +}
 diff -Nru a/src/a2dp-aac-amc.h b/src/a2dp-aac-amc.h
 --- a/src/a2dp-aac-amc.h	1970-01-01 05:30:00
-+++ b/src/a2dp-aac-amc.h	2026-11-14 18:05:38
++++ b/src/a2dp-aac-amc.h	2026-11-14 21:40:16
 @@ -0,0 +1,18 @@
 +/*
 + * n72: A2DP AAC-LC encoding on the iPod touch 2G's AMC audio coprocessor.
@@ -298,13 +326,13 @@ diff -Nru a/src/a2dp-aac-amc.h b/src/a2dp-aac-amc.h
 +
 +/* /dev/amc exists: advertise only what the coprocessor encodes */
 +bool a2dp_aac_amc_available(void);
-+/* -1: not for the coprocessor (nothing done, use FDK-AAC); 0: ran and ended */
++/* -1: use FDK-AAC (not for the coprocessor, or it gave way); 0: ran and ended */
 +int a2dp_aac_amc_enc_thread(struct ba_transport_pcm *t_pcm);
 +
 +#endif
 diff -Nru a/src/a2dp-aac.c b/src/a2dp-aac.c
 --- a/src/a2dp-aac.c	2026-11-14 18:04:22
-+++ b/src/a2dp-aac.c	2026-11-14 18:07:21
++++ b/src/a2dp-aac.c	2026-11-14 21:40:16
 @@ -27,6 +27,7 @@
  #include <glib.h>
  
@@ -322,12 +350,14 @@ diff -Nru a/src/a2dp-aac.c b/src/a2dp-aac.c
  
  	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
  	pthread_cleanup_push(PTHREAD_CLEANUP(ba_transport_pcm_thread_cleanup), t_pcm);
-@@ -416,6 +417,13 @@
+@@ -416,6 +417,15 @@
  	return NULL;
  }
  
-+/* n72: the AMC coprocessor when it can, else FDK-AAC */
++/* n72: the AMC coprocessor when it can, else (or from when it gives way) FDK-AAC */
 +void *a2dp_aac_enc_thread(struct ba_transport_pcm *t_pcm) {
++	/* as every IO thread: no cancellation until the cleanup is pushed */
++	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
 +	if (a2dp_aac_amc_enc_thread(t_pcm) == 0)
 +		return NULL;
 +	return a2dp_aac_fdk_enc_thread(t_pcm);
@@ -336,7 +366,7 @@ diff -Nru a/src/a2dp-aac.c b/src/a2dp-aac.c
  __attribute__ ((weak))
  void *a2dp_aac_dec_thread(struct ba_transport_pcm *t_pcm) {
  
-@@ -717,13 +725,23 @@
+@@ -717,13 +727,23 @@
  		return errno = ENOTSUP, -1;
  	}
  
@@ -495,8 +525,8 @@ diff -Nru a/src/n72-amc-latm.h b/src/n72-amc-latm.h
 +#endif
 diff -Nru a/src/n72-s5l8720-amc.h b/src/n72-s5l8720-amc.h
 --- a/src/n72-s5l8720-amc.h	1970-01-01 05:30:00
-+++ b/src/n72-s5l8720-amc.h	2026-11-14 19:20:22
-@@ -0,0 +1,93 @@
++++ b/src/n72-s5l8720-amc.h	2026-11-14 21:40:16
+@@ -0,0 +1,100 @@
 +/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 +/*
 + * S5L8720 AMC audio coprocessor (iPod touch 2G): hardware audio decoding.
@@ -506,6 +536,13 @@ diff -Nru a/src/n72-s5l8720-amc.h b/src/n72-s5l8720-amc.h
 + * one frame of 16-bit little-endian interleaved PCM at the stream's rate.
 + * With AMC_CODEC_AACENC the direction is reversed: AMC_IOC_ENCODE takes
 + * 1024-frame blocks of that PCM and returns raw AAC-LC access units.
++ *
++ * Several opens share the coprocessor (each is saved and restored around
++ * the others), but the encoder and a decoder do not fit together in real
++ * time, so one gives way with EBUSY (also mid-stream) and its caller goes
++ * on on the CPU: AAC-LC and MP3 decoders give way to the encoder; the
++ * encoder gives way to HE-AAC, ALAC and Audible decoders (no CPU decoder
++ * of the same quality on the device). Decoders share with each other.
 + * Packets are raw: AAC access units without ADTS/LATM headers, MP3 frames
 + * with their header, ALAC packets as stored in the MP4 file.
 + */

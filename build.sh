@@ -85,7 +85,7 @@ build_programs() {
 	mkdir -p "$OUT/gst-amc"
 	$CC -O2 -Wall -fPIC -shared -idirafter "$KHDR" -o "$OUT/gst-amc/libgstamc.so" "$A/pkg/n72-tools/gst/gstamcdec.c" \
 		$(PKG_CONFIG_SYSROOT_DIR=/sysroot PKG_CONFIG_LIBDIR=/sysroot/usr/lib/pkgconfig:/sysroot/usr/share/pkgconfig \
-		  pkg-config --cflags --libs gstreamer-1.0 gstreamer-base-1.0 gstreamer-audio-1.0)
+		  pkg-config --cflags --libs gstreamer-1.0 gstreamer-base-1.0 gstreamer-audio-1.0 fdk-aac libmpg123)
 	${CROSS}strip "$OUT/gst-amc/libgstamc.so"
 	ls "$TOOLS_OUT"
 }
@@ -94,11 +94,13 @@ build_programs() {
 # lean gst-plugins-base-dev (Alpine's pulls in Mesa); packages cached in
 # alpine-work/apk-cache, so later builds need no network.
 sysroot_gst() {
-	[ -f /sysroot/usr/lib/pkgconfig/gstreamer-video-1.0.pc ] && return 0
+	[ -f /sysroot/usr/lib/pkgconfig/gstreamer-video-1.0.pc ] && [ -f /sysroot/usr/lib/pkgconfig/fdk-aac.pc ] && return 0
 	mkdir -p "$OUT/apk-cache"
 	apk add --root /sysroot --arch armhf --no-scripts --cache-dir "$OUT/apk-cache" \
 		--keys-dir /usr/share/apk/keys/armhf --allow-untrusted \
-		--repository "$REPO" gstreamer-dev gst-plugins-base-dev >/dev/null
+		--repository "$REPO" -X https://dl-cdn.alpinelinux.org/alpine/v3.24/main \
+		-X https://dl-cdn.alpinelinux.org/alpine/v3.24/community \
+		gstreamer-dev gst-plugins-base-dev fdk-aac-dev mpg123-dev >/dev/null
 }
 
 # ---------------------------------------------------------------- packages
@@ -177,7 +179,7 @@ build_packages() {
 	mkpkg n72-ui "Touch launcher for the iPod touch 2G" \
 		-I "depends:openrc n72-tools n72-yt gst-plugins-bad>=1.28.3-r51"
 	mkpkg n72-tools "iPod touch 2G tools: video player, decoder and display tests, audio, NAND image" \
-		-I "depends:kexec-tools gstreamer libdrm gst-plugins-base gst-plugins-good gst-plugins-bad"
+		-I "depends:kexec-tools gstreamer libdrm gst-plugins-base gst-plugins-good gst-plugins-bad fdk-aac libmpg123"
 	mkpkg n72-browser "Web browser for the iPod touch 2G (NetSurf with a touch front end)" \
 		-I "depends:libcurl libpng libjpeg-turbo libwebp expat freetype font-dejavu ca-certificates-bundle curl"
 	mkpkg n72-firmware "Firmware for the iPod touch 2G (from this device's iOS; local only)"
