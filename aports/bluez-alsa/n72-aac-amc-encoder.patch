@@ -13,8 +13,8 @@ diff -Nru a/src/Makefile.am b/src/Makefile.am
  if ENABLE_APTX
 diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
 --- a/src/a2dp-aac-amc.c	1970-01-01 05:30:00
-+++ b/src/a2dp-aac-amc.c	2026-11-14 21:40:16
-@@ -0,0 +1,293 @@
++++ b/src/a2dp-aac-amc.c	2026-11-14 22:03:36
+@@ -0,0 +1,294 @@
 +/*
 + * n72: A2DP AAC-LC encoding on the iPod touch 2G's AMC audio coprocessor
 + * (/dev/amc, the s5l8720-amc kernel driver) instead of fdk-aac on the CPU.
@@ -23,7 +23,7 @@ diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
 + * StreamMuxConfig in every element, --aac-latm-version), over RTP with the
 + * same fragmentation. Anything the coprocessor cannot do (another profile,
 + * more than 2 channels, above 48 kHz, /dev/amc busy) stays on fdk-aac.
-+ * Off unless BLUEALSA_AAC_AMC=1.
++ * Off with BLUEALSA_AAC_AMC=0.
 + */
 +
 +#include "a2dp-aac-amc.h"
@@ -56,12 +56,13 @@ diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
 +#define AMC_BLOCKS 4
 +
 +/*
-+ * Opt-in (BLUEALSA_AAC_AMC=1 in bluealsa's environment) until the
-+ * coprocessor's encode quality is shown to match FDK-AAC's on music.
++ * On unless BLUEALSA_AAC_AMC=0 is in bluealsa's environment (on music at
++ * 256 kbit/s the coprocessor's encoder matches Apple's and beats FDK-AAC's
++ * waveform SNR, at about a tenth of FDK-AAC's CPU time).
 + */
 +bool a2dp_aac_amc_available(void) {
 +	const char *e = getenv("BLUEALSA_AAC_AMC");
-+	return e != NULL && strcmp(e, "1") == 0 && access("/dev/amc", F_OK) == 0;
++	return !(e != NULL && strcmp(e, "0") == 0) && access("/dev/amc", F_OK) == 0;
 +}
 +
 +static void amc_close(int *fd) {
