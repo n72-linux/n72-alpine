@@ -2,11 +2,13 @@
 # Maintainer: Bradley Saulteaux <-@bradso.to>
 pkgname=bluez-alsa
 pkgver=4.3.1
-pkgrel=52
+pkgrel=53
 # n72: Alpine's 3.24 aport + fdk-aac-libinfo-size.patch (start-up crash
 # under OpenRC) + transport-reconfigure-race.patch (a codec reconfiguration
 # we start, e.g. the ALSA plugin asking for another sample rate, ended with
-# no transport: "Transport already configured"); state in /var/lib. pkgrel 50 keeps it ahead of Alpine's rebuilds of 4.3.1; a
+# no transport: "Transport already configured") + n72-aac-amc-encoder.patch
+# (A2DP AAC-LC on the AMC audio coprocessor, opt-in: BLUEALSA_AAC_AMC=1; LATM like
+# fdk's; fdk-aac stays for everything else); state in /var/lib. pkgrel 50 keeps it ahead of Alpine's rebuilds of 4.3.1; a
 # new upstream version replaces it.
 pkgdesc="Bluetooth Audio ALSA Backend"
 url="https://github.com/Arkq/bluez-alsa"
@@ -27,6 +29,7 @@ makedepends="
 	liblc3-dev
 	libfreeaptx-dev
 	libtool
+	linux-headers
 	ncurses-dev
 	readline-dev
 	sbc-dev
@@ -50,6 +53,7 @@ source="$pkgname-$pkgver.tar.gz::https://github.com/Arkq/bluez-alsa/archive/v$pk
 	bluealsa.confd
 	fdk-aac-libinfo-size.patch
 	transport-reconfigure-race.patch
+	n72-aac-amc-encoder.patch
 	"
 
 prepare() {
@@ -119,4 +123,5 @@ db9ac0ce58c03062d65eab2a0ccaed3ddd23de6eda3572ac0d038557c6bb7f243a3551eebae70593
 ae50f9c39b8f725f793f362336d1823b1c20ebf877b1ae736601ef48e030b8c79094018d270e098476dc98ef888aae577e7a0ebda70451c3168d79c5e2baf859  bluealsa.confd
 4c00d517948b96175d687800dff4522e6eff61dd6bcc4b53ba06c159522b7c0596a0a1809f36651f3c1e0bd5fe455779846afbead06d0756d07dc33b9ab801be  fdk-aac-libinfo-size.patch
 66c9e0fdbefb40b7ca20568596310e32cb20c4e753be99b127438e1ce0ab7bc13228e0dcc3f973fc2d5c7fb5a65f197b2f00e75fc76542edb6505f8c5e9f909c  transport-reconfigure-race.patch
+5d630dbf9c09505140703d7d0e81716029fcc9a1d50b390bdfca032fde742572f431ba442b480e0176a30f65f6d3459a1f27a9dc7de55806ced8536272ea71dc  n72-aac-amc-encoder.patch
 "

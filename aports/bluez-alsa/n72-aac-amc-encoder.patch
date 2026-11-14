@@ -1,0 +1,592 @@
+diff -Nru a/src/Makefile.am b/src/Makefile.am
+--- a/src/Makefile.am	2026-11-14 18:04:22
++++ b/src/Makefile.am	2026-11-14 18:07:21
+@@ -52,7 +52,8 @@
+ 
+ if ENABLE_AAC
+ bluealsa_SOURCES += \
+-	a2dp-aac.c
++	a2dp-aac.c \
++	a2dp-aac-amc.c
+ endif
+ 
+ if ENABLE_APTX
+diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
+--- a/src/a2dp-aac-amc.c	1970-01-01 05:30:00
++++ b/src/a2dp-aac-amc.c	2026-11-14 19:20:12
+@@ -0,0 +1,265 @@
++/*
++ * n72: A2DP AAC-LC encoding on the iPod touch 2G's AMC audio coprocessor
++ * (/dev/amc, the s5l8720-amc kernel driver) instead of fdk-aac on the CPU.
++ * The coprocessor gives raw AAC-LC access units; they go out as the same
++ * LATM AudioMuxElements fdk-aac makes here (TT_MP4_LATM_MCP1, a
++ * StreamMuxConfig in every element, --aac-latm-version), over RTP with the
++ * same fragmentation. Anything the coprocessor cannot do (another profile,
++ * more than 2 channels, above 48 kHz, /dev/amc busy) stays on fdk-aac.
++ * Off unless BLUEALSA_AAC_AMC=1.
++ */
++
++#include "a2dp-aac-amc.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#include "ba-config.h"
++#include "ba-transport.h"
++#include "ba-transport-pcm.h"
++#include "io.h"
++#include "rtp.h"
++#include "shared/a2dp-codecs.h"
++#include "shared/defs.h"
++#include "shared/ffb.h"
++#include "shared/log.h"
++#include "shared/rt.h"
++
++#include "n72-amc-latm.h"
++#include "n72-s5l8720-amc.h"
++
++/* blocks of 1024 frames per AMC_IOC_ENCODE when the PCM is there */
++#define AMC_BLOCKS 4
++
++/*
++ * Opt-in (BLUEALSA_AAC_AMC=1 in bluealsa's environment) until the
++ * coprocessor's encode quality is shown to match FDK-AAC's on music.
++ */
++bool a2dp_aac_amc_available(void) {
++	const char *e = getenv("BLUEALSA_AAC_AMC");
++	return e != NULL && strcmp(e, "1") == 0 && access("/dev/amc", F_OK) == 0;
++}
++
++static void amc_close(int *fd) {
++	if (*fd != -1)
++		close(*fd);
++}
++
++static int amc_start(int fd, unsigned int samplerate, unsigned int channels,
++		unsigned int bitrate) {
++	struct amc_start s = {
++		.codec = AMC_CODEC_AACENC,
++		.rate = samplerate,
++		.channels = channels,
++		.bitrate = bitrate,
++	};
++	return ioctl(fd, AMC_IOC_START, &s);
++}
++
++/* one access unit as one LATM element, fragmented over RTP like fdk's path */
++static int amc_send_au(struct ba_transport_pcm *t_pcm, ffb_t *bt,
++		rtp_header_t *rtp_header, uint8_t *rtp_payload, size_t payload_cap,
++		struct rtp_state *rtp, const uint8_t *au, size_t au_len,
++		unsigned int samplerate, unsigned int channels) {
++
++	struct ba_transport *t = t_pcm->t;
++	size_t payload_len = amc_latm_element(rtp_payload, payload_cap, au, au_len,
++			samplerate, channels, config.aac_latm_version);
++	if (payload_len == 0) {
++		error("AAC: LATM element does not fit: %zu", au_len);
++		return 0;
++	}
++
++	size_t payload_len_max = t->mtu_write - RTP_HEADER_LEN;
++	for (;;) {
++
++		size_t chunk_len = payload_len > payload_len_max ? payload_len_max : payload_len;
++		rtp_header->markbit = payload_len <= payload_len_max;
++		rtp_state_new_frame(rtp, rtp_header);
++
++		ffb_rewind(bt);
++		ffb_seek(bt, RTP_HEADER_LEN + chunk_len);
++
++		ssize_t len = ffb_blen_out(bt);
++		if ((len = io_bt_write(t_pcm, bt->data, len)) <= 0) {
++			if (len == -1)
++				error("BT write error: %s", strerror(errno));
++			return -1;
++		}
++
++		len -= RTP_HEADER_LEN;
++		if ((payload_len -= len) == 0)
++			break;
++		debug("AAC payload fragmentation: extra %zu bytes", payload_len);
++		memmove(rtp_payload, rtp_payload + len, payload_len);
++
++	}
++
++	return 0;
++}
++
++int a2dp_aac_amc_enc_thread(struct ba_transport_pcm *t_pcm) {
++
++	if (!a2dp_aac_amc_available())
++		return -1;
++
++	struct ba_transport *t = t_pcm->t;
++	const a2dp_aac_t *configuration = &t->a2dp.configuration.aac;
++	const unsigned int channels = t_pcm->channels;
++	const unsigned int samplerate = t_pcm->sampling;
++	unsigned int bitrate = A2DP_AAC_GET_BITRATE(*configuration);
++
++	if (configuration->object_type != AAC_OBJECT_TYPE_MPEG4_LC &&
++			configuration->object_type != AAC_OBJECT_TYPE_MPEG2_LC)
++		return -1;
++	if (channels < 1 || channels > 2 || samplerate > 48000 ||
++			amc_aac_rate_index(samplerate) < 0 ||
++			t_pcm->format != BA_TRANSPORT_PCM_FORMAT_S16_2LE)
++		return -1;
++	/* the coprocessor's CBR: the negotiated maximum, at most 320 kbit/s */
++	if (bitrate == 0 || bitrate > 320000)
++		bitrate = 320000;
++
++	int fd;
++	if ((fd = open("/dev/amc", O_RDWR | O_CLOEXEC)) == -1) {
++		info("AAC: AMC coprocessor not available (%s): using FDK-AAC", strerror(errno));
++		return -1;
++	}
++	if (amc_start(fd, samplerate, channels, bitrate) == -1) {
++		info("AAC: AMC encoder refused %u Hz, %u ch, %u bit/s (%s): using FDK-AAC",
++				samplerate, channels, bitrate, strerror(errno));
++		close(fd);
++		return -1;
++	}
++	info("AAC: encoding on the AMC coprocessor: %u Hz, %u ch, %u bit/s",
++			samplerate, channels, bitrate);
++
++	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
++	pthread_cleanup_push(PTHREAD_CLEANUP(ba_transport_pcm_thread_cleanup), t_pcm);
++	pthread_cleanup_push(PTHREAD_CLEANUP(amc_close), &fd);
++
++	struct io_poll io = { .timeout = -1 };
++	const unsigned int block = 1024 * channels;	/* samples */
++	uint8_t au[AMC_BLOCKS * AMC_MAX_AU];
++	uint32_t sizes[AMC_MAX_ENC_BLOCKS];
++
++	ffb_t bt = { 0 };
++	ffb_t pcm = { 0 };
++	pthread_cleanup_push(PTHREAD_CLEANUP(ffb_free), &bt);
++	pthread_cleanup_push(PTHREAD_CLEANUP(ffb_free), &pcm);
++
++	const size_t payload_cap = AMC_MAX_AU + 64;
++	if (ffb_init(&pcm, block * AMC_BLOCKS, sizeof(int16_t)) == -1 ||
++			ffb_init_uint8_t(&bt, RTP_HEADER_LEN + payload_cap) == -1) {
++		error("Couldn't create data buffers: %s", strerror(errno));
++		goto fail_ffb;
++	}
++
++	rtp_header_t *rtp_header;
++	uint8_t *rtp_payload = rtp_a2dp_init(bt.data, &rtp_header, NULL, 0);
++
++	struct rtp_state rtp = { .synced = false };
++	rtp_state_init(&rtp, samplerate, 90000);
++
++	debug_transport_pcm_thread_loop(t_pcm, "START");
++	for (ba_transport_pcm_state_set_running(t_pcm);;) {
++
++		bool flush = false;
++		switch (io_poll_and_read_pcm(&io, t_pcm, &pcm)) {
++		case -1:
++			if (errno == ESTALE) {
++				/* drain: the encoder's delay out with three blocks of silence */
++				flush = true;
++				break;
++			}
++			error("PCM poll and read error: %s", strerror(errno));
++			/* fall-through */
++		case 0:
++			ba_transport_stop_if_no_clients(t);
++			continue;
++		}
++
++		if (flush) {
++			size_t have = ffb_len_out(&pcm) % block;
++			if (have != 0) {
++				/* pad the partial block, then the silence */
++				size_t pad = block - have;
++				memset(pcm.tail, 0, pad * pcm.size);
++				ffb_seek(&pcm, pad);
++			}
++		}
++
++		unsigned int silence = flush ? 3 : 0;
++		while (ffb_len_out(&pcm) >= block || silence) {
++
++			unsigned int n = ffb_len_out(&pcm) / block;
++			if (n == 0) {
++				memset(pcm.data, 0, block * pcm.size);
++				ffb_rewind(&pcm);
++				ffb_seek(&pcm, block);
++				n = 1;
++				silence--;
++			}
++			if (n > AMC_BLOCKS)
++				n = AMC_BLOCKS;
++
++			struct amc_encode e = {
++				.in = (uintptr_t)pcm.data,
++				.in_bytes = n * block * pcm.size,
++				.out = (uintptr_t)au,
++				.out_size = sizeof(au),
++				.sizes = (uintptr_t)sizes,
++			};
++			if (ioctl(fd, AMC_IOC_ENCODE, &e) == -1 || e.error != 0) {
++				error("AAC: AMC encoder failed (%s, code %d): restarting it",
++						e.error ? "bitstream" : strerror(errno), e.error);
++				if (amc_start(fd, samplerate, channels, bitrate) == -1) {
++					error("AAC: AMC encoder restart failed: %s", strerror(errno));
++					goto fail;
++				}
++				e.blocks_done = n;	/* those frames are lost */
++				e.packets = 0;
++			}
++
++			const uint8_t *p = au;
++			for (unsigned int i = 0; i < e.packets; i++) {
++				if (amc_send_au(t_pcm, &bt, rtp_header, rtp_payload, payload_cap,
++							&rtp, p, sizes[i], samplerate, channels) == -1)
++					goto fail;
++				p += sizes[i];
++				rtp_state_update(&rtp, 1024);
++			}
++			/* blocks without an access unit (the encoder's start-up delay) */
++			if (e.blocks_done > e.packets)
++				rtp_state_update(&rtp, (e.blocks_done - e.packets) * 1024);
++
++			/* keep data transfer at a constant bit rate */
++			asrsync_sync(&io.asrs, e.blocks_done * 1024);
++			/* update busy delay (encoding overhead) */
++			t_pcm->delay = asrsync_get_busy_usec(&io.asrs) / 100;
++
++			ffb_shift(&pcm, e.blocks_done * block);
++
++		}
++
++		if (flush)
++			ffb_rewind(&pcm);
++
++	}
++
++fail:
++	debug_transport_pcm_thread_loop(t_pcm, "EXIT");
++fail_ffb:
++	pthread_cleanup_pop(1);
++	pthread_cleanup_pop(1);
++	pthread_cleanup_pop(1);
++	pthread_cleanup_pop(1);
++	return 0;
++}
+diff -Nru a/src/a2dp-aac-amc.h b/src/a2dp-aac-amc.h
+--- a/src/a2dp-aac-amc.h	1970-01-01 05:30:00
++++ b/src/a2dp-aac-amc.h	2026-11-14 18:05:38
+@@ -0,0 +1,18 @@
++/*
++ * n72: A2DP AAC-LC encoding on the iPod touch 2G's AMC audio coprocessor.
++ */
++
++#pragma once
++#ifndef BLUEALSA_A2DPAACAMC_H_
++#define BLUEALSA_A2DPAACAMC_H_
++
++#include <stdbool.h>
++
++#include "ba-transport-pcm.h"
++
++/* /dev/amc exists: advertise only what the coprocessor encodes */
++bool a2dp_aac_amc_available(void);
++/* -1: not for the coprocessor (nothing done, use FDK-AAC); 0: ran and ended */
++int a2dp_aac_amc_enc_thread(struct ba_transport_pcm *t_pcm);
++
++#endif
+diff -Nru a/src/a2dp-aac.c b/src/a2dp-aac.c
+--- a/src/a2dp-aac.c	2026-11-14 18:04:22
++++ b/src/a2dp-aac.c	2026-11-14 18:07:21
+@@ -27,6 +27,7 @@
+ #include <glib.h>
+ 
+ #include "a2dp.h"
++#include "a2dp-aac-amc.h"
+ #include "ba-config.h"
+ #include "ba-transport.h"
+ #include "ba-transport-pcm.h"
+@@ -147,7 +148,7 @@
+ 	return 5;
+ }
+ 
+-void *a2dp_aac_enc_thread(struct ba_transport_pcm *t_pcm) {
++static void *a2dp_aac_fdk_enc_thread(struct ba_transport_pcm *t_pcm) {
+ 
+ 	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+ 	pthread_cleanup_push(PTHREAD_CLEANUP(ba_transport_pcm_thread_cleanup), t_pcm);
+@@ -416,6 +417,13 @@
+ 	return NULL;
+ }
+ 
++/* n72: the AMC coprocessor when it can, else FDK-AAC */
++void *a2dp_aac_enc_thread(struct ba_transport_pcm *t_pcm) {
++	if (a2dp_aac_amc_enc_thread(t_pcm) == 0)
++		return NULL;
++	return a2dp_aac_fdk_enc_thread(t_pcm);
++}
++
+ __attribute__ ((weak))
+ void *a2dp_aac_dec_thread(struct ba_transport_pcm *t_pcm) {
+ 
+@@ -717,13 +725,23 @@
+ 		return errno = ENOTSUP, -1;
+ 	}
+ 
+-	if (caps_aac & CAPF_ER_AAC_SCAL)
++	/* n72: with the AMC coprocessor, only what it encodes: AAC-LC, 1-2
++	 * channels, up to 48 kHz (anything else would encode on the CPU) */
++	const bool amc = a2dp_aac_amc_available();
++	if (amc) {
++		sep->config.capabilities.aac.channel_mode &=
++			AAC_CHANNEL_MODE_MONO | AAC_CHANNEL_MODE_STEREO;
++		A2DP_AAC_SET_SAMPLING_FREQ(sep->config.capabilities.aac,
++				A2DP_AAC_GET_SAMPLING_FREQ(sep->config.capabilities.aac) &
++				~(AAC_SAMPLING_FREQ_64000 | AAC_SAMPLING_FREQ_88200 | AAC_SAMPLING_FREQ_96000));
++	}
++	if (!amc && caps_aac & CAPF_ER_AAC_SCAL)
+ 		sep->config.capabilities.aac.object_type |= AAC_OBJECT_TYPE_MPEG4_SCA;
+-	if (caps_sbr & CAPF_SBR_HQ)
++	if (!amc && caps_sbr & CAPF_SBR_HQ)
+ 		sep->config.capabilities.aac.object_type |= AAC_OBJECT_TYPE_MPEG4_HE;
+-	if (caps_sbr & CAPF_SBR_PS_MPEG)
++	if (!amc && caps_sbr & CAPF_SBR_PS_MPEG)
+ 		sep->config.capabilities.aac.object_type |= AAC_OBJECT_TYPE_MPEG4_HE2;
+-	if (caps_aac & CAPF_ER_AAC_ELDV2)
++	if (!amc && caps_aac & CAPF_ER_AAC_ELDV2)
+ 		sep->config.capabilities.aac.object_type |= AAC_OBJECT_TYPE_MPEG4_ELD2;
+ 	if (caps_aac & CAPF_AAC_UNIDRC)
+ 		sep->config.capabilities.aac.drc = 1;
+diff -Nru a/src/n72-amc-latm.h b/src/n72-amc-latm.h
+--- a/src/n72-amc-latm.h	1970-01-01 05:30:00
++++ b/src/n72-amc-latm.h	2026-11-14 18:04:31
+@@ -0,0 +1,125 @@
++/*
++ * amc-latm.h: MPEG-4 LATM AudioMuxElement for raw AAC-LC access units
++ * (ISO/IEC 14496-3 1.7.3), as A2DP AAC carries them over RTP (RFC 3016):
++ * muxConfigPresent = 1, the StreamMuxConfig in every element (fdk-aac's
++ * TT_MP4_LATM_MCP1 with a header period of 1, which bluez-alsa uses), one
++ * program, one layer, one subframe, frameLengthType 0. audioMuxVersion 0
++ * or 1 (bluez-alsa's --aac-latm-version, default 1).
++ *
++ * Header only, shared by n72amcenc and bluez-alsa's AMC encoder.
++ */
++#ifndef AMC_LATM_H
++#define AMC_LATM_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++struct amc_bw {
++	uint8_t *p;
++	size_t cap, bit;	/* bits written */
++	int overflow;
++};
++
++/* n <= 8 bits of v at the current position */
++static inline void amc_bw_put8(struct amc_bw *w, uint32_t v, unsigned int n)
++{
++	size_t byte = w->bit >> 3;
++	unsigned int off = w->bit & 7;
++	unsigned int x = (v & ((1u << n) - 1)) << (16 - off - n);	/* 16-bit window */
++
++	if (byte + (off + n > 8) >= w->cap) {
++		w->overflow = 1;
++		return;
++	}
++	if (!off)
++		w->p[byte] = 0;
++	w->p[byte] |= x >> 8;
++	if (off + n > 8)
++		w->p[byte + 1] = x & 0xff;
++	w->bit += n;
++}
++
++static inline void amc_bw_put(struct amc_bw *w, uint32_t v, unsigned int n)
++{
++	while (n > 8) {
++		n -= 8;
++		amc_bw_put8(w, v >> n, 8);
++	}
++	if (n)
++		amc_bw_put8(w, v, n);
++}
++
++/* LatmGetValue's inverse: bytesForValue (2 bits), then the value */
++static inline void amc_bw_latm_value(struct amc_bw *w, uint32_t v)
++{
++	unsigned int bytes = v < 0x100 ? 1 : v < 0x10000 ? 2 : v < 0x1000000 ? 3 : 4;
++
++	amc_bw_put(w, bytes - 1, 2);
++	amc_bw_put(w, v, 8 * bytes);
++}
++
++static inline int amc_aac_rate_index(unsigned int rate)
++{
++	static const unsigned int r[13] = { 96000, 88200, 64000, 48000, 44100, 32000,
++					    24000, 22050, 16000, 12000, 11025, 8000, 7350 };
++	for (int i = 0; i < 13; i++)
++		if (r[i] == rate)
++			return i;
++	return -1;
++}
++
++/* AudioSpecificConfig for AAC-LC: 16 bits */
++static inline void amc_bw_asc(struct amc_bw *w, unsigned int rate, unsigned int channels)
++{
++	amc_bw_put(w, 2, 5);				/* audioObjectType: AAC LC */
++	amc_bw_put(w, amc_aac_rate_index(rate), 4);	/* samplingFrequencyIndex */
++	amc_bw_put(w, channels, 4);			/* channelConfiguration */
++	amc_bw_put(w, 0, 1);				/* frameLengthFlag: 1024 */
++	amc_bw_put(w, 0, 1);				/* dependsOnCoreCoder */
++	amc_bw_put(w, 0, 1);				/* extensionFlag */
++}
++
++/*
++ * One AudioMuxElement(1) around one access unit, byte aligned.
++ * Returns its length in bytes, or 0 if it does not fit in cap.
++ */
++static inline size_t amc_latm_element(uint8_t *out, size_t cap, const uint8_t *au, size_t len,
++				      unsigned int rate, unsigned int channels, unsigned int version)
++{
++	struct amc_bw w = { out, cap, 0, 0 };
++	size_t n;
++
++	if (amc_aac_rate_index(rate) < 0 || channels < 1 || channels > 2 || version > 1)
++		return 0;
++	amc_bw_put(&w, 0, 1);			/* useSameStreamMux: no, a StreamMuxConfig follows */
++	/* StreamMuxConfig */
++	amc_bw_put(&w, version, 1);		/* audioMuxVersion */
++	if (version) {
++		amc_bw_put(&w, 0, 1);		/* audioMuxVersionA */
++		amc_bw_latm_value(&w, 0xff);	/* taraBufferFullness */
++	}
++	amc_bw_put(&w, 1, 1);			/* allStreamsSameTimeFraming */
++	amc_bw_put(&w, 0, 6);			/* numSubFrames - 1 */
++	amc_bw_put(&w, 0, 4);			/* numProgram - 1 */
++	amc_bw_put(&w, 0, 3);			/* numLayer - 1 */
++	if (version)
++		amc_bw_latm_value(&w, 16);	/* ascLen: the AudioSpecificConfig's bits */
++	amc_bw_asc(&w, rate, channels);
++	amc_bw_put(&w, 0, 3);			/* frameLengthType: variable, PayloadLengthInfo */
++	amc_bw_put(&w, 0xff, 8);		/* latmBufferFullness */
++	amc_bw_put(&w, 0, 1);			/* otherDataPresent */
++	amc_bw_put(&w, 0, 1);			/* crcCheckPresent */
++	/* PayloadLengthInfo: 255 per full byte, then the rest */
++	for (n = len; n >= 255; n -= 255)
++		amc_bw_put(&w, 255, 8);
++	amc_bw_put(&w, n, 8);
++	/* PayloadMux */
++	for (n = 0; n < len; n++)
++		amc_bw_put(&w, au[n], 8);
++	while (w.bit & 7)
++		amc_bw_put(&w, 0, 1);		/* byte alignment */
++	return w.overflow ? 0 : w.bit >> 3;
++}
++
++#endif
+diff -Nru a/src/n72-s5l8720-amc.h b/src/n72-s5l8720-amc.h
+--- a/src/n72-s5l8720-amc.h	1970-01-01 05:30:00
++++ b/src/n72-s5l8720-amc.h	2026-11-14 19:20:22
+@@ -0,0 +1,93 @@
++/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
++/*
++ * S5L8720 AMC audio coprocessor (iPod touch 2G): hardware audio decoding.
++ *
++ * Open /dev/amc (one user at a time), AMC_IOC_START a stream, then hand it
++ * whole compressed packets with AMC_IOC_DECODE; every packet comes back as
++ * one frame of 16-bit little-endian interleaved PCM at the stream's rate.
++ * With AMC_CODEC_AACENC the direction is reversed: AMC_IOC_ENCODE takes
++ * 1024-frame blocks of that PCM and returns raw AAC-LC access units.
++ * Packets are raw: AAC access units without ADTS/LATM headers, MP3 frames
++ * with their header, ALAC packets as stored in the MP4 file.
++ */
++#ifndef _UAPI_LINUX_S5L8720_AMC_H
++#define _UAPI_LINUX_S5L8720_AMC_H
++
++#include <sys/ioctl.h>
++#include <linux/types.h>
++
++enum amc_codec {
++	AMC_CODEC_MP3 = 0,	/* MPEG-1/2 Layer III */
++	AMC_CODEC_AAC = 1,	/* AAC-LC */
++	AMC_CODEC_HEAAC = 2,	/* HE-AAC (SBR), HE-AACv2 with AMC_START_PS */
++	AMC_CODEC_ALAC = 3,	/* Apple Lossless, 16-bit */
++	AMC_CODEC_AUDB = 4,	/* Audible, 8 or 16 kHz */
++	AMC_CODEC_AACENC = 5,	/* AAC-LC encoder: 16-bit PCM in, raw AAC out */
++};
++
++#define AMC_START_PS	(1 << 0)	/* HE-AAC: parametric stereo (aacp) */
++
++struct amc_start {
++	__u32 codec;		/* enum amc_codec */
++	__u32 rate;		/* output sample rate in Hz (HE-AAC: the SBR rate) */
++	__u32 channels;		/* output channels, 1 or 2 */
++	__u32 flags;		/* AMC_START_* */
++	__u8 cookie[4];		/* ALAC: bitDepth, pb, mb, kb from the 'alac' atom */
++	/* returned */
++	__u32 frames_per_packet;	/* PCM frames per packet */
++	__u32 bitrate;		/* AACENC: bits per second (0 = 128000) */
++	__u32 reserved[3];
++};
++
++#define AMC_DECODE_DRAIN	(1 << 0)	/* last call of the stream: pad the input */
++
++struct amc_decode {
++	__u64 in;		/* packets back to back */
++	__u64 sizes;		/* __u32 sizes[npackets], bytes */
++	__u64 out;		/* PCM */
++	__u32 npackets;
++	__u32 out_size;		/* bytes available at out */
++	__u32 flags;		/* AMC_DECODE_* */
++	/* returned */
++	__u32 packets_done;
++	__u32 out_bytes;
++	__s32 error;		/* 0, or the coprocessor's error code */
++	__u32 reserved[4];
++};
++
++/* limits of one AMC_IOC_DECODE call */
++#define AMC_MAX_INPUT		0x8000
++#define AMC_MAX_PACKETS		256
++
++/*
++ * AMC_IOC_ENCODE: in_bytes = a whole number of 1024-frame blocks (at most
++ * AMC_MAX_ENC_BLOCKS). Each block yields at most one access unit (the
++ * encoder's start-up delay yields none); out gets them back to back,
++ * sizes[] their lengths. At the end of a stream, encode three blocks of
++ * silence to get the last samples out.
++ */
++#define AMC_MAX_ENC_BLOCKS	8
++#define AMC_MAX_AU		1536	/* bytes: 6144 bits per channel, 2 channels */
++
++struct amc_encode {
++	__u64 in;		/* PCM, S16_LE interleaved */
++	__u64 out;		/* access units */
++	__u64 sizes;		/* __u32 sizes[AMC_MAX_ENC_BLOCKS] */
++	__u32 in_bytes;
++	__u32 out_size;
++	__u32 flags;		/* none yet: 0 */
++	/* returned */
++	__u32 blocks_done;
++	__u32 packets;
++	__u32 out_bytes;
++	__s32 error;		/* 0, or why the encoder stopped (call START again) */
++	__u32 notes;		/* blocks with a status code the encoder went on after */
++	__u32 last_note;	/* the last such code */
++	__u32 reserved[2];
++};
++
++#define AMC_IOC_START	_IOWR(0xA6, 0x00, struct amc_start)
++#define AMC_IOC_DECODE	_IOWR(0xA6, 0x01, struct amc_decode)
++#define AMC_IOC_ENCODE	_IOWR(0xA6, 0x02, struct amc_encode)
++
++#endif
