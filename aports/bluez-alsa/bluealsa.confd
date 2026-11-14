@@ -3,4 +3,7 @@
 # bluealsa does not assume any default profile
 # At least one profile has to be set
 # Allow also additional options
-BLUEALSA_CONF="-p a2dp-source -p a2dp-sink"
+# n72: A2DP at 44.1 kHz where the device takes it (--a2dp-force-audio-cd):
+# the card, most music and YouTube's audio are 44.1 kHz, so nothing is
+# resampled to 48 kHz on the way.
+BLUEALSA_CONF="-p a2dp-source -p a2dp-sink --a2dp-force-audio-cd"

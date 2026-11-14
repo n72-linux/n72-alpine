@@ -2,7 +2,7 @@
 # Maintainer: Bradley Saulteaux <-@bradso.to>
 pkgname=bluez-alsa
 pkgver=4.3.1
-pkgrel=54
+pkgrel=55
 # n72: Alpine's 3.24 aport + fdk-aac-libinfo-size.patch (start-up crash
 # under OpenRC) + transport-reconfigure-race.patch (a codec reconfiguration
 # we start, e.g. the ALSA plugin asking for another sample rate, ended with
@@ -120,7 +120,7 @@ utils() {
 sha512sums="
 db9ac0ce58c03062d65eab2a0ccaed3ddd23de6eda3572ac0d038557c6bb7f243a3551eebae70593c519bc4db070923b9997a6cc4e6546000a2279c56fe1f2e5  bluez-alsa-4.3.1.tar.gz
 3a631e940cc56f3f7b9a49f5e69d057be08e876334d29ec9e0839ad80e8829d970e099d01f180a1e4fef237f324bcb16abdc702dbb6d0b46e3d318625e805cae  bluealsa.initd
-ae50f9c39b8f725f793f362336d1823b1c20ebf877b1ae736601ef48e030b8c79094018d270e098476dc98ef888aae577e7a0ebda70451c3168d79c5e2baf859  bluealsa.confd
+a02283eb9d1b482c4994c10a44946cb12199f091cecf0c2b47000dc739d644e6726804f5d6877fb5dcbd193633c5b0bdd695d5a6f9c80b654322af0cebd903f1  bluealsa.confd
 4c00d517948b96175d687800dff4522e6eff61dd6bcc4b53ba06c159522b7c0596a0a1809f36651f3c1e0bd5fe455779846afbead06d0756d07dc33b9ab801be  fdk-aac-libinfo-size.patch
 66c9e0fdbefb40b7ca20568596310e32cb20c4e753be99b127438e1ce0ab7bc13228e0dcc3f973fc2d5c7fb5a65f197b2f00e75fc76542edb6505f8c5e9f909c  transport-reconfigure-race.patch
 d26fad03fe18a7d6e74fcf7195f86e4b6f9d4e4199eee2685118c999b7f462b664820162decfc713903ed97622225d1abaff5e1087f8dc5b3a482785368d6a4b  n72-aac-amc-encoder.patch
