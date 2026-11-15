@@ -1,8 +1,12 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * n72amcenc: encode 16-bit PCM to AAC-LC on the AMC audio coprocessor
  * (/dev/amc, kernel driver s5l8720-amc).
  *
- *   n72amcenc [-b bitrate] [-n blocks-per-call] [-l latm-version] [-q] IN.wav OUT.aac|OUT.loas
+ *   n72amcenc [-b bitrate] [-n blocks-per-call] [-l latm-version] [-q] [-s N:SECONDS] IN.wav OUT.aac|OUT.loas
+ *
+ * -s N:SECONDS pauses after N blocks (with the stream started), for tests
+ * across a suspend or another stream taking the coprocessor.
  *
  * IN: a 16-bit PCM WAV, mono or stereo, 8-48 kHz. OUT.aac gets ADTS
  * frames, OUT.loas LATM AudioMuxElements (amc-latm.h, as bluez-alsa sends
@@ -33,8 +37,10 @@ static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | 
 int main(int argc, char **argv)
 {
 	unsigned bitrate = 256000, per_call = AMC_MAX_ENC_BLOCKS, latmver = 1, quiet = 0;
+	unsigned pause_at = 0, pause_s = 0;
 	int o;
-	while ((o = getopt(argc, argv, "b:n:l:q")) != -1) {
+	while ((o = getopt(argc, argv, "b:n:l:qs:")) != -1) {
+		if (o == 's' && sscanf(optarg, "%u:%u", &pause_at, &pause_s) == 2) continue;
 		if (o == 'b') bitrate = atoi(optarg);
 		else if (o == 'n') per_call = atoi(optarg);
 		else if (o == 'l') latmver = atoi(optarg);
@@ -84,7 +90,14 @@ int main(int argc, char **argv)
 	size_t done = 0, units = 0, bytes = 0, notes = 0;
 	unsigned last_note = 0;
 	int sri = amc_aac_rate_index(rate);
+	int paused = 0;
 	while (done < nblocks) {
+		/* -s N:S: a pause in mid-stream (tests: suspend, a switch) */
+		if (pause_at && !paused && done >= pause_at) {
+			fprintf(stderr, "pausing after %zu blocks for %u s\n", done, pause_s);
+			sleep(pause_s);
+			paused = 1;
+		}
 		size_t n = nblocks - done < per_call ? nblocks - done : per_call;
 		memset(in, 0, n * block);
 		size_t from = done * block;

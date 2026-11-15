@@ -1,8 +1,12 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * n72amcdec: decode an ADTS AAC (.aac) or MP3 file on the AMC audio
  * coprocessor (/dev/amc, kernel driver s5l8720-amc) to raw PCM.
  *
- *   n72amcdec [-b packets-per-call] [-q] IN.aac|IN.mp3 OUT.pcm|-
+ *   n72amcdec [-b packets-per-call] [-q] [-s N:SECONDS] IN.aac|IN.mp3 OUT.pcm|-
+ *
+ * -s N:SECONDS pauses after N packets (with the stream started), for
+ * tests across a suspend or another stream taking the coprocessor.
  *
  * Output: S16_LE interleaved at the stream's rate (printed on stderr).
  * Prints the decode time and the CPU time it cost.
@@ -45,15 +49,16 @@ static double now(void)
 
 int main(int argc, char **argv)
 {
-	unsigned batch = 16, quiet = 0;
+	unsigned batch = 16, quiet = 0, pause_at = 0, pause_s = 0;
 	int o;
-	while ((o = getopt(argc, argv, "b:q")) != -1) {
+	while ((o = getopt(argc, argv, "b:qs:")) != -1) {
 		if (o == 'b') batch = atoi(optarg);
 		else if (o == 'q') quiet = 1;
+		else if (o == 's' && sscanf(optarg, "%u:%u", &pause_at, &pause_s) == 2) ;
 		else return 2;
 	}
 	if (argc - optind != 2 || !batch || batch > AMC_MAX_PACKETS) {
-		fprintf(stderr, "usage: n72amcdec [-b packets-per-call] [-q] IN.aac|IN.mp3 OUT.pcm|-\n");
+		fprintf(stderr, "usage: n72amcdec [-b packets-per-call] [-q] [-s N:SECONDS] IN.aac|IN.mp3 OUT.pcm|-\n");
 		return 2;
 	}
 	FILE *fi = fopen(argv[optind], "rb");
@@ -107,7 +112,14 @@ int main(int argc, char **argv)
 	size_t frame = s.frames_per_packet * s.channels * 2;
 	uint8_t *in = malloc(AMC_MAX_INPUT), *out = malloc(frame * batch);
 	size_t k = 0, total = 0;
+	int paused = 0;
 	while (k < np) {
+		/* -s N:S: a pause in mid-stream (tests: suspend, a switch) */
+		if (pause_at && !paused && k >= pause_at) {
+			fprintf(stderr, "pausing after %zu packets for %u s\n", k, pause_s);
+			sleep(pause_s);
+			paused = 1;
+		}
 		uint32_t sizes[AMC_MAX_PACKETS], n = 0, b = 0;
 		while (k + n < np && n < batch && b + sz[k + n] <= AMC_MAX_INPUT) {
 			memcpy(in + b, d + off[k + n], sz[k + n]);
