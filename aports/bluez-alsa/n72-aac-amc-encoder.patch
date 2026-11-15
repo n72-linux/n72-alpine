@@ -13,15 +13,16 @@ diff -Nru a/src/Makefile.am b/src/Makefile.am
  if ENABLE_APTX
 diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
 --- a/src/a2dp-aac-amc.c	1970-01-01 05:30:00
-+++ b/src/a2dp-aac-amc.c	2026-11-14 22:03:36
-@@ -0,0 +1,294 @@
++++ b/src/a2dp-aac-amc.c	2026-11-15 16:18:15
+@@ -0,0 +1,345 @@
 +/*
 + * n72: A2DP AAC-LC encoding on the iPod touch 2G's AMC audio coprocessor
 + * (/dev/amc, the s5l8720-amc kernel driver) instead of fdk-aac on the CPU.
 + * The coprocessor gives raw AAC-LC access units; they go out as the same
 + * LATM AudioMuxElements fdk-aac makes here (TT_MP4_LATM_MCP1, a
 + * StreamMuxConfig in every element, --aac-latm-version), over RTP with the
-+ * same fragmentation. Anything the coprocessor cannot do (another profile,
++ * same fragmentation; its bitrate is fitted to the packet size, see
++ * amc_fit_bitrate(). Anything the coprocessor cannot do (another profile,
 + * more than 2 channels, above 48 kHz, /dev/amc busy) stays on fdk-aac.
 + * Off with BLUEALSA_AAC_AMC=0.
 + */
@@ -60,6 +61,41 @@ diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
 + * 256 kbit/s the coprocessor's encoder matches Apple's and beats FDK-AAC's
 + * waveform SNR, at about a tenth of FDK-AAC's CPU time).
 + */
++/*
++ * The bitrate that keeps the coprocessor's access units inside one packet.
++ *
++ * An AudioMuxElement larger than the L2CAP MTU has to be fragmented over
++ * several RTP packets (RFC 3016), which many headsets do not reassemble:
++ * they play nothing. FDK-AAC is kept from it by a peak bitrate (bluez-alsa's
++ * default 220 kbit/s gives 651-byte elements for a 672-byte MTU). The
++ * coprocessor's CBR has a bit reservoir and no peak setting: its units
++ * vary around the average (music at 128-320 kbit/s: 99.9 % stay within
++ * +15 %; a transient after a quiet passage can take twice the average, and
++ * is then fragmented). So the average is the negotiated bitrate, lowered
++ * until units 15 % above it still fit a packet.
++ */
++#define AMC_HEADROOM_PCT 15
++
++static unsigned int amc_fit_bitrate(unsigned int bitrate, unsigned int mtu,
++		unsigned int samplerate, unsigned int *au_max) {
++
++	*au_max = AMC_MAX_AU;
++	if (mtu <= RTP_HEADER_LEN)
++		return bitrate;	/* not known: as negotiated */
++
++	const size_t room = mtu - RTP_HEADER_LEN;
++	size_t n = room;
++	while (n > 0 && amc_latm_size(n, config.aac_latm_version) > room)
++		n--;
++	if (n < AMC_MAX_AU)
++		*au_max = n;
++
++	/* bytes per 1024 frames to bit/s */
++	const unsigned long long fit = (unsigned long long)n * 100 / (100 + AMC_HEADROOM_PCT)
++		* 8 * samplerate / 1024;
++	return fit < bitrate ? fit : bitrate;
++}
++
 +bool a2dp_aac_amc_available(void) {
 +	const char *e = getenv("BLUEALSA_AAC_AMC");
 +	return !(e != NULL && strcmp(e, "0") == 0) && access("/dev/amc", F_OK) == 0;
@@ -85,7 +121,7 @@ diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
 +static int amc_send_au(struct ba_transport_pcm *t_pcm, ffb_t *bt,
 +		rtp_header_t *rtp_header, uint8_t *rtp_payload, size_t payload_cap,
 +		struct rtp_state *rtp, const uint8_t *au, size_t au_len,
-+		unsigned int samplerate, unsigned int channels) {
++		unsigned int samplerate, unsigned int channels, unsigned int *fragmented) {
 +
 +	struct ba_transport *t = t_pcm->t;
 +	size_t payload_len = amc_latm_element(rtp_payload, payload_cap, au, au_len,
@@ -96,6 +132,8 @@ diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
 +	}
 +
 +	size_t payload_len_max = t->mtu_write - RTP_HEADER_LEN;
++	if (payload_len > payload_len_max)
++		(*fragmented)++;
 +	for (;;) {
 +
 +		size_t chunk_len = payload_len > payload_len_max ? payload_len_max : payload_len;
@@ -149,9 +187,17 @@ diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
 +			amc_aac_rate_index(samplerate) < 0 ||
 +			t_pcm->format != BA_TRANSPORT_PCM_FORMAT_S16_2LE)
 +		return -1;
-+	/* the coprocessor's CBR: the negotiated maximum, at most 320 kbit/s */
++	/* the coprocessor's CBR: the negotiated maximum, at most 320 kbit/s,
++	 * and no more than fits a packet */
 +	if (bitrate == 0 || bitrate > 320000)
 +		bitrate = 320000;
++	const unsigned int negotiated = bitrate;
++	unsigned int au_max;
++	bitrate = amc_fit_bitrate(bitrate, t->mtu_write, samplerate, &au_max);
++	if (bitrate < 32000 * channels) {
++		info("AAC: MTU %u leaves the AMC encoder %u bit/s: using FDK-AAC", t->mtu_write, bitrate);
++		return -1;
++	}
 +
 +	int fd;
 +	if ((fd = open("/dev/amc", O_RDWR | O_CLOEXEC)) == -1) {
@@ -164,9 +210,11 @@ diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
 +		close(fd);
 +		return -1;
 +	}
-+	info("AAC: encoding on the AMC coprocessor: %u Hz, %u ch, %u bit/s",
-+			samplerate, channels, bitrate);
++	info("AAC: encoding on the AMC coprocessor: %u Hz, %u ch, %u bit/s"
++			" (negotiated %u; MTU %u: access units up to %u bytes fit a packet)",
++			samplerate, channels, bitrate, negotiated, t->mtu_write, au_max);
 +
++	unsigned int frames = 0, fragmented = 0;
 +	bool fallback = false;	/* the coprocessor went: FDK-AAC from here */
 +	bool have_pcm = false;
 +	unsigned int failures = 0;
@@ -276,8 +324,9 @@ diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
 +			const uint8_t *p = au;
 +			for (unsigned int i = 0; i < e.packets; i++) {
 +				if (amc_send_au(t_pcm, &bt, rtp_header, rtp_payload, payload_cap,
-+							&rtp, p, sizes[i], samplerate, channels) == -1)
++							&rtp, p, sizes[i], samplerate, channels, &fragmented) == -1)
 +					goto fail;
++				frames++;
 +				p += sizes[i];
 +				rtp_state_update(&rtp, 1024);
 +			}
@@ -300,6 +349,8 @@ diff -Nru a/src/a2dp-aac-amc.c b/src/a2dp-aac-amc.c
 +	}
 +
 +fail:
++	if (fragmented != 0)
++		info("AAC: %u of %u AMC frames did not fit a packet and were fragmented", fragmented, frames);
 +	debug_transport_pcm_thread_loop(t_pcm, fallback ? "TO FDK-AAC" : "EXIT");
 +fail_ffb:
 +	pthread_cleanup_pop(1);
@@ -397,8 +448,8 @@ diff -Nru a/src/a2dp-aac.c b/src/a2dp-aac.c
  		sep->config.capabilities.aac.drc = 1;
 diff -Nru a/src/n72-amc-latm.h b/src/n72-amc-latm.h
 --- a/src/n72-amc-latm.h	1970-01-01 05:30:00
-+++ b/src/n72-amc-latm.h	2026-11-14 18:04:31
-@@ -0,0 +1,125 @@
++++ b/src/n72-amc-latm.h	2026-11-15 16:18:15
+@@ -0,0 +1,156 @@
 +/*
 + * amc-latm.h: MPEG-4 LATM AudioMuxElement for raw AAC-LC access units
 + * (ISO/IEC 14496-3 1.7.3), as A2DP AAC carries them over RTP (RFC 3016):
@@ -406,6 +457,11 @@ diff -Nru a/src/n72-amc-latm.h b/src/n72-amc-latm.h
 + * TT_MP4_LATM_MCP1 with a header period of 1, which bluez-alsa uses), one
 + * program, one layer, one subframe, frameLengthType 0. audioMuxVersion 0
 + * or 1 (bluez-alsa's --aac-latm-version, default 1).
++ *
++ * Like fdk-aac, the AudioSpecificConfig is padded with fill bits (ascLen
++ * counts them, audioMuxVersion 1) so that the StreamMuxConfig, and so the
++ * payload, ends on a byte boundary, as in the streams headsets are
++ * tested with. (fdk-aac's own decoder takes either form.)
 + *
 + * Header only, shared by n72amcenc and bluez-alsa's AMC encoder.
 + */
@@ -481,6 +537,39 @@ diff -Nru a/src/n72-amc-latm.h b/src/n72-amc-latm.h
 +	amc_bw_put(w, 0, 1);				/* extensionFlag */
 +}
 +
++/* the StreamMuxConfig with fill bits after the AudioSpecificConfig */
++static inline void amc_bw_stream_mux_config(struct amc_bw *w, unsigned int rate,
++					    unsigned int channels, unsigned int version,
++					    unsigned int fill)
++{
++	amc_bw_put(w, version, 1);		/* audioMuxVersion */
++	if (version) {
++		amc_bw_put(w, 0, 1);		/* audioMuxVersionA */
++		amc_bw_latm_value(w, 0xff);	/* taraBufferFullness */
++	}
++	amc_bw_put(w, 1, 1);			/* allStreamsSameTimeFraming */
++	amc_bw_put(w, 0, 6);			/* numSubFrames - 1 */
++	amc_bw_put(w, 0, 4);			/* numProgram - 1 */
++	amc_bw_put(w, 0, 3);			/* numLayer - 1 */
++	if (version)
++		amc_bw_latm_value(w, 16 + fill);	/* ascLen: the ASC and its fill bits */
++	amc_bw_asc(w, rate, channels);
++	amc_bw_put(w, 0, fill);			/* fillBits */
++	amc_bw_put(w, 0, 3);			/* frameLengthType: variable, PayloadLengthInfo */
++	amc_bw_put(w, 0xff, 8);			/* latmBufferFullness */
++	amc_bw_put(w, 0, 1);			/* otherDataPresent */
++	amc_bw_put(w, 0, 1);			/* crcCheckPresent */
++}
++
++/* the size of the AudioMuxElement around an access unit of len bytes */
++static inline size_t amc_latm_size(size_t len, unsigned int version)
++{
++	/* useSameStreamMux + StreamMuxConfig: 72 bits with the fill bits
++	 * (version 1), 45 bits (version 0); then PayloadLengthInfo, the unit
++	 * and the byte alignment */
++	return (version ? 9 : 6) + len / 255 + 1 + len;
++}
++
 +/*
 + * One AudioMuxElement(1) around one access unit, byte aligned.
 + * Returns its length in bytes, or 0 if it does not fit in cap.
@@ -489,28 +578,21 @@ diff -Nru a/src/n72-amc-latm.h b/src/n72-amc-latm.h
 +				      unsigned int rate, unsigned int channels, unsigned int version)
 +{
 +	struct amc_bw w = { out, cap, 0, 0 };
++	unsigned int fill = 0;
 +	size_t n;
 +
 +	if (amc_aac_rate_index(rate) < 0 || channels < 1 || channels > 2 || version > 1)
 +		return 0;
-+	amc_bw_put(&w, 0, 1);			/* useSameStreamMux: no, a StreamMuxConfig follows */
-+	/* StreamMuxConfig */
-+	amc_bw_put(&w, version, 1);		/* audioMuxVersion */
++	/* fill bits only exist with ascLen (version 1): there, align the payload */
 +	if (version) {
-+		amc_bw_put(&w, 0, 1);		/* audioMuxVersionA */
-+		amc_bw_latm_value(&w, 0xff);	/* taraBufferFullness */
++		uint8_t probe[32];
++		struct amc_bw p = { probe, sizeof(probe), 1, 0 };	/* after useSameStreamMux */
++
++		amc_bw_stream_mux_config(&p, rate, channels, version, 0);
++		fill = (8 - p.bit % 8) % 8;
 +	}
-+	amc_bw_put(&w, 1, 1);			/* allStreamsSameTimeFraming */
-+	amc_bw_put(&w, 0, 6);			/* numSubFrames - 1 */
-+	amc_bw_put(&w, 0, 4);			/* numProgram - 1 */
-+	amc_bw_put(&w, 0, 3);			/* numLayer - 1 */
-+	if (version)
-+		amc_bw_latm_value(&w, 16);	/* ascLen: the AudioSpecificConfig's bits */
-+	amc_bw_asc(&w, rate, channels);
-+	amc_bw_put(&w, 0, 3);			/* frameLengthType: variable, PayloadLengthInfo */
-+	amc_bw_put(&w, 0xff, 8);		/* latmBufferFullness */
-+	amc_bw_put(&w, 0, 1);			/* otherDataPresent */
-+	amc_bw_put(&w, 0, 1);			/* crcCheckPresent */
++	amc_bw_put(&w, 0, 1);			/* useSameStreamMux: no, a StreamMuxConfig follows */
++	amc_bw_stream_mux_config(&w, rate, channels, version, fill);
 +	/* PayloadLengthInfo: 255 per full byte, then the rest */
 +	for (n = len; n >= 255; n -= 255)
 +		amc_bw_put(&w, 255, 8);

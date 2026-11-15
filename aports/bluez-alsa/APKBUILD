@@ -2,7 +2,7 @@
 # Maintainer: Bradley Saulteaux <-@bradso.to>
 pkgname=bluez-alsa
 pkgver=4.3.1
-pkgrel=55
+pkgrel=56
 # n72: Alpine's 3.24 aport + fdk-aac-libinfo-size.patch (start-up crash
 # under OpenRC) + transport-reconfigure-race.patch (a codec reconfiguration
 # we start, e.g. the ALSA plugin asking for another sample rate, ended with
@@ -123,5 +123,5 @@ db9ac0ce58c03062d65eab2a0ccaed3ddd23de6eda3572ac0d038557c6bb7f243a3551eebae70593
 a02283eb9d1b482c4994c10a44946cb12199f091cecf0c2b47000dc739d644e6726804f5d6877fb5dcbd193633c5b0bdd695d5a6f9c80b654322af0cebd903f1  bluealsa.confd
 4c00d517948b96175d687800dff4522e6eff61dd6bcc4b53ba06c159522b7c0596a0a1809f36651f3c1e0bd5fe455779846afbead06d0756d07dc33b9ab801be  fdk-aac-libinfo-size.patch
 66c9e0fdbefb40b7ca20568596310e32cb20c4e753be99b127438e1ce0ab7bc13228e0dcc3f973fc2d5c7fb5a65f197b2f00e75fc76542edb6505f8c5e9f909c  transport-reconfigure-race.patch
-d26fad03fe18a7d6e74fcf7195f86e4b6f9d4e4199eee2685118c999b7f462b664820162decfc713903ed97622225d1abaff5e1087f8dc5b3a482785368d6a4b  n72-aac-amc-encoder.patch
+35722090a207a82847c43dbee9a02b65d12b8fdf532d504cb376bc2d45c7c6f8e0aafd39aa2394bbc0848dd055b44f7ada7cc8e80198f6d0eae562304b3b87c6  n72-aac-amc-encoder.patch
 "
