@@ -17,8 +17,12 @@
  * pipeline and clock; FILE|URI may be sound only.
  *
  * Control: datagrams to the abstract socket "@n72-player" (n72-ui):
- *   play | pause | toggle | seek MS | skip +-MS | rot 0|90|270 | quit
- *   status -> "playing|paused|ended POS_MS DUR_MS ROT\nTITLE"
+ *   play | pause | toggle | seek MS | skip +-MS | rot 0|90|270 | bg | fg | quit
+ *   status -> "playing|paused|ended POS_MS DUR_MS ROT BG VIDEO\nTITLE"
+ * bg: in the background (Home with sound playing): the picture off the
+ * screen and the video decoder fed nothing, the sound going on; fg: the
+ * pictures back from where the sound is. BG is 1 while in the background,
+ * VIDEO 1 if there are pictures at all.
  * ROT is the screen's turn as LVGL counts it (90: the iPod lies on its
  * right side, home button right... see n72-ui's rotation), which the
  * picture follows. N72_PLAYER_ROT sets the starting one.
@@ -59,6 +63,7 @@ static GMainLoop *loop;
 static gboolean ended;
 static volatile int rot;		/* 0, 90, 270 */
 static char title[128];
+static volatile gboolean hidden;	/* in the background: nothing on the screen */
 
 /* ------------------------------------------------------------ display */
 
@@ -402,6 +407,13 @@ static void show(GstSample *s)
 	int w, h, pw, ph, r = rot, dw, dh, sw = 0, sh = 0;
 
 	g_mutex_lock(&show_mx);
+	if (hidden) {
+		/* (a picture still on its way when it went to the background) */
+		if (s)
+			gst_sample_unref(s);
+		g_mutex_unlock(&show_mx);
+		return;
+	}
 	if (!s)
 		s = shown ? gst_sample_ref(shown) : NULL;
 	if (!s || !nv12_info(gst_sample_get_caps(s), &vi)) {
@@ -617,6 +629,90 @@ static void set_playing(gboolean on)
 	gst_element_set_state(pipe_, on ? GST_STATE_PLAYING : GST_STATE_PAUSED);
 }
 
+/*
+ * The background. The pictures stop at the video decoder's input: a probe
+ * there drops the coded buffers (events still pass: segments, EOS), so the
+ * hardware decoder and the copy for the screen do nothing. The picture sink
+ * leaves the pipeline's preroll meanwhile (async off): a seek or a pause
+ * from the shade's controls would otherwise wait for a picture that never
+ * comes. Back in front, a flushing seek to where the sound is brings a key
+ * frame and the pictures resume in time with it (accurate: decoded from the
+ * key frame on, shown from that position, no jump in the sound).
+ */
+static GstElement *vsink;
+static GstElement *vdec;		/* the video decoder (deep-element-added) */
+static gulong vdec_probe;
+static gboolean has_video;		/* the picture sink has a stream */
+
+static GstPadProbeReturn drop_coded(GstPad *pad, GstPadProbeInfo *info, gpointer ud)
+{
+	(void)pad;
+	(void)info;
+	(void)ud;
+	return GST_PAD_PROBE_DROP;
+}
+
+static void bg_set(gboolean on)
+{
+	GstPad *p;
+
+	if (on == hidden)
+		return;
+	if (!has_video || !vsink) {
+		hidden = on;	/* (sound alone: nothing to hide) */
+		return;
+	}
+	if (on) {
+		g_object_set(vsink, "async", FALSE, NULL);
+		if (vdec && !vdec_probe && (p = gst_element_get_static_pad(vdec, "sink"))) {
+			vdec_probe = gst_pad_add_probe(p, GST_PAD_PROBE_TYPE_BUFFER |
+							  GST_PAD_PROBE_TYPE_BUFFER_LIST,
+						       drop_coded, NULL, NULL);
+			gst_object_unref(p);
+		}
+		g_mutex_lock(&show_mx);
+		hidden = TRUE;
+		drmModeSetPlane(drm, plane_id, crtc_id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+		if (shown)
+			gst_sample_unref(shown);	/* (its decoder buffer back) */
+		shown = NULL;
+		g_mutex_unlock(&show_mx);
+		return;
+	}
+	g_mutex_lock(&show_mx);
+	hidden = FALSE;
+	g_mutex_unlock(&show_mx);
+	if (vdec && vdec_probe && (p = gst_element_get_static_pad(vdec, "sink"))) {
+		gst_pad_remove_probe(p, vdec_probe);
+		gst_object_unref(p);
+	}
+	vdec_probe = 0;
+	g_object_set(vsink, "async", TRUE, NULL);
+	{
+		gint64 at = pos_ms(FALSE);
+
+		if (at >= 0 && !ended &&
+		    !gst_element_seek_simple(pipe_, GST_FORMAT_TIME,
+					     GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE,
+					     at * GST_MSECOND))
+			fprintf(stderr, "n72-player: back in front: seek to %lld ms refused\n",
+				(long long)at);
+	}
+}
+
+/* The video decoder, as decodebin adds it (inside the uridecodebin). */
+static void on_deep_added(GstBin *bin, GstBin *sub, GstElement *el, gpointer ud)
+{
+	GstElementFactory *f = gst_element_get_factory(el);
+	const gchar *k = f ? gst_element_factory_get_metadata(f, GST_ELEMENT_METADATA_KLASS) : NULL;
+
+	(void)bin;
+	(void)sub;
+	(void)ud;
+	if (!vdec && k && strstr(k, "Decoder") && strstr(k, "Video"))
+		vdec = gst_object_ref(el);
+}
+
 static gboolean on_sock(gint fd, GIOCondition c, gpointer ud)
 {
 	struct sockaddr_un from;
@@ -630,9 +726,10 @@ static gboolean on_sock(gint fd, GIOCondition c, gpointer ud)
 			     (struct sockaddr *)&from, &fl)) > 0) {
 		buf[n] = 0;
 		if (!strncmp(buf, "status", 6)) {
-			int k = snprintf(out, sizeof(out), "%s %lld %lld %d\n%s",
+			int k = snprintf(out, sizeof(out), "%s %lld %lld %d %d %d\n%s",
 					 ended ? "ended" : is_playing() ? "playing" : "paused",
-					 (long long)pos_ms(FALSE), (long long)pos_ms(TRUE), rot, title);
+					 (long long)pos_ms(FALSE), (long long)pos_ms(TRUE), rot,
+					 hidden ? 1 : 0, has_video ? 1 : 0, title);
 
 			sendto(fd, out, k, MSG_DONTWAIT, (struct sockaddr *)&from, fl);
 		} else if (!strcmp(buf, "play")) {
@@ -655,6 +752,10 @@ static gboolean on_sock(gint fd, GIOCondition c, gpointer ud)
 				rot = r;
 				show(NULL);
 			}
+		} else if (!strcmp(buf, "bg")) {
+			bg_set(TRUE);
+		} else if (!strcmp(buf, "fg")) {
+			bg_set(FALSE);
 		} else if (!strcmp(buf, "quit")) {
 			g_main_loop_quit(loop);
 		}
@@ -986,11 +1087,23 @@ static gboolean drop_unused(gpointer ud)
 		gboolean linked = gst_pad_is_linked(p);
 
 		gst_object_unref(p);
+		if (i == 0)
+			has_video = linked;
 		if (linked)
 			continue;
 		gst_element_set_locked_state(sk[i], TRUE);
 		gst_element_set_state(sk[i], GST_STATE_NULL);
-		gst_bin_remove(GST_BIN(pipe_), sk[i]);
+		gst_bin_remove(GST_BIN(pipe_), sk[i]);	/* (the bin's ref: gone with it) */
+		if (i == 0)
+			vsink = NULL;
+		else
+			abin = asink = NULL;	/* (route_apply_dev looks at asink) */
+	}
+	if (hidden && has_video) {
+		/* sent to the background before the streams were known: now
+		 * the decoder's input stops too */
+		hidden = FALSE;
+		bg_set(TRUE);
 	}
 	return G_SOURCE_REMOVE;
 }
@@ -1186,6 +1299,7 @@ int main(int argc, char **argv)
 			return 1;
 		gst_bin_add(GST_BIN(pipe_), d);
 	}
+	g_signal_connect(pipe_, "deep-element-added", G_CALLBACK(on_deep_added), NULL);
 	gst_bus_add_watch(gst_element_get_bus(pipe_), on_bus, NULL);
 	gst_bus_set_sync_handler(gst_element_get_bus(pipe_), on_sync, NULL, NULL);
 	route_read(route_addr, sizeof(route_addr));	/* (what "default" is now) */
