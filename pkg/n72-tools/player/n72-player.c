@@ -630,26 +630,43 @@ static void set_playing(gboolean on)
 }
 
 /*
- * The background. The pictures stop at the video decoder's input: a probe
- * there drops the coded buffers (events still pass: segments, EOS), so the
- * hardware decoder and the copy for the screen do nothing. The picture sink
- * leaves the pipeline's preroll meanwhile (async off): a seek or a pause
- * from the shade's controls would otherwise wait for a picture that never
- * comes. Back in front, a flushing seek to where the sound is brings a key
- * frame and the pictures resume in time with it (accurate: decoded from the
- * key frame on, shown from that position, no jump in the sound).
+ * The background: the pictures stop at the video decoder's input, by a
+ * probe there, in one of two ways.
+ *
+ * Pictures from a stream of their own (--audio: YouTube): the probe blocks.
+ * The stream backs up behind it (decodebin's queue fills, the demuxer
+ * waits), so nothing is demuxed, parsed or decoded; only its download goes
+ * on into the temporary file, as in front. So the pictures are on the iPod
+ * when the player comes back, with or without the network by then.
+ * Measured on the device (640x360, 2026-11-17): the sound alone 19.6 % of
+ * the CPU; the pictures dropped instead of blocked 31.2 % (demuxed and
+ * parsed for nothing). The sound's end is then the player's (on_audio_event:
+ * the blocked picture sink never sees its stream's end).
+ *
+ * Pictures and sound from one file (one demuxer): the probe drops the coded
+ * buffers. Blocking would stop the demuxer, and the sound with it; dropped,
+ * it goes on at the sound's pace. Events pass either way (segments, EOS).
+ *
+ * The picture sink leaves the pipeline's preroll meanwhile (async off): a
+ * seek or a pause from the shade's controls would otherwise wait for a
+ * picture that never comes. Back in front, a flushing seek to where the
+ * sound is brings a key frame and the pictures resume in time with it
+ * (accurate: decoded from the key frame on, shown from that position, no
+ * jump in the sound); the probe goes after it, so that nothing from before
+ * the seek reaches the screen.
  */
 static GstElement *vsink;
+static GstElement *vbin;		/* the pictures' own uridecodebin (--audio), else NULL */
 static GstElement *vdec;		/* the video decoder (deep-element-added) */
 static gulong vdec_probe;
 static gboolean has_video;		/* the picture sink has a stream */
 
-static GstPadProbeReturn drop_coded(GstPad *pad, GstPadProbeInfo *info, gpointer ud)
+static GstPadProbeReturn hold_coded(GstPad *pad, GstPadProbeInfo *info, gpointer ud)
 {
 	(void)pad;
 	(void)info;
-	(void)ud;
-	return GST_PAD_PROBE_DROP;
+	/* (blocking: OK keeps the pad blocked while the probe is there) */
+	return GPOINTER_TO_INT(ud) ? GST_PAD_PROBE_OK : GST_PAD_PROBE_DROP;
 }
 
 static void bg_set(gboolean on)
@@ -665,9 +682,10 @@ static void bg_set(gboolean on)
 	if (on) {
 		g_object_set(vsink, "async", FALSE, NULL);
 		if (vdec && !vdec_probe && (p = gst_element_get_static_pad(vdec, "sink"))) {
-			vdec_probe = gst_pad_add_probe(p, GST_PAD_PROBE_TYPE_BUFFER |
+			vdec_probe = gst_pad_add_probe(p, (vbin ? GST_PAD_PROBE_TYPE_BLOCK : 0) |
+							  GST_PAD_PROBE_TYPE_BUFFER |
 							  GST_PAD_PROBE_TYPE_BUFFER_LIST,
-						       drop_coded, NULL, NULL);
+						       hold_coded, GINT_TO_POINTER(vbin != NULL), NULL);
 			gst_object_unref(p);
 		}
 		g_mutex_lock(&show_mx);
@@ -677,16 +695,10 @@ static void bg_set(gboolean on)
 			gst_sample_unref(shown);	/* (its decoder buffer back) */
 		shown = NULL;
 		g_mutex_unlock(&show_mx);
+		fprintf(stderr, "n72-player: to the background (pictures %s)\n",
+			vbin ? "held, their download goes on" : "dropped before the decoder");
 		return;
 	}
-	g_mutex_lock(&show_mx);
-	hidden = FALSE;
-	g_mutex_unlock(&show_mx);
-	if (vdec && vdec_probe && (p = gst_element_get_static_pad(vdec, "sink"))) {
-		gst_pad_remove_probe(p, vdec_probe);
-		gst_object_unref(p);
-	}
-	vdec_probe = 0;
 	g_object_set(vsink, "async", TRUE, NULL);
 	{
 		gint64 at = pos_ms(FALSE);
@@ -697,7 +709,41 @@ static void bg_set(gboolean on)
 					     at * GST_MSECOND))
 			fprintf(stderr, "n72-player: back in front: seek to %lld ms refused\n",
 				(long long)at);
+		fprintf(stderr, "n72-player: in front again, pictures from %lld ms\n", (long long)at);
 	}
+	g_mutex_lock(&show_mx);
+	hidden = FALSE;
+	g_mutex_unlock(&show_mx);
+	if (vdec && vdec_probe && (p = gst_element_get_static_pad(vdec, "sink"))) {
+		gst_pad_remove_probe(p, vdec_probe);
+		gst_object_unref(p);
+	}
+	vdec_probe = 0;
+}
+
+/*
+ * The sound's stream has ended while the pictures are held in the
+ * background: their sink will not see an end, so the pipeline would wait
+ * for it for good. Once the last of the sound has played out (the sink's
+ * 200 ms and the queues before it), the player ends as at any end.
+ */
+static gboolean bg_ended(gpointer ud)
+{
+	(void)ud;
+	if (hidden && vdec_probe) {
+		ended = TRUE;
+		g_main_loop_quit(loop);
+	}
+	return G_SOURCE_REMOVE;
+}
+
+static GstPadProbeReturn on_audio_event(GstPad *pad, GstPadProbeInfo *info, gpointer ud)
+{
+	(void)pad;
+	(void)ud;
+	if (GST_EVENT_TYPE(GST_PAD_PROBE_INFO_EVENT(info)) == GST_EVENT_EOS && hidden && vbin)
+		g_timeout_add(700, bg_ended, NULL);
+	return GST_PAD_PROBE_OK;
 }
 
 /* The video decoder, as decodebin adds it (inside the uridecodebin). */
@@ -1007,7 +1053,7 @@ static gchar *to_uri(const char *a)
 	return u ? u : g_strdup(a);
 }
 
-static GstElement *vsink, *abin;
+static GstElement *abin;
 static gboolean want_video_audio;	/* sound from the video's URI too */
 
 /*
@@ -1066,6 +1112,7 @@ static GstElement *audio_branch(void)
 	gst_bin_add_many(GST_BIN(b), cv, rs, sk, NULL);
 	gst_element_link_many(cv, rs, sk, NULL);
 	p = gst_element_get_static_pad(cv, "sink");
+	gst_pad_add_probe(p, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, on_audio_event, NULL, NULL);
 	gst_element_add_pad(b, gst_ghost_pad_new("sink", p));
 	gst_object_unref(p);
 	return b;
@@ -1287,6 +1334,8 @@ int main(int argc, char **argv)
 		if (!d)
 			return 1;
 		gst_bin_add(GST_BIN(pipe_), d);
+		if (audio)
+			vbin = d;	/* (pictures alone: held, not dropped, in the background) */
 	}
 	g_free(uri);
 	if (audio) {
