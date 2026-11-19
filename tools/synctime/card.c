@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 /* The built-in card playing silence (alsa-lib); its descriptor for synctime.c. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <poll.h>
 #include <alsa/asoundlib.h>
 
@@ -36,6 +37,12 @@ int card_open(unsigned long *bufp, unsigned long *perp)
 	snd_pcm_sw_params_get_boundary(sw, &boundary);
 	snd_pcm_sw_params_set_start_threshold(h, sw, 1);
 	snd_pcm_sw_params_set_stop_threshold(h, sw, boundary);	/* runs on, as under dmix */
+	if (getenv("SYNCTIME_SILENCE")) {
+		/* as dmix sets its slave: the kernel silences what was played,
+		 * at every pointer update */
+		snd_pcm_sw_params_set_silence_threshold(h, sw, 0);
+		snd_pcm_sw_params_set_silence_size(h, sw, boundary);
+	}
 	snd_pcm_sw_params(h, sw);
 	if (snd_pcm_writei(h, zeros, buffer) < 0) {
 		fprintf(stderr, "write failed\n");

@@ -27,6 +27,26 @@ static double now_us(void)
 	return ts.tv_sec * 1e6 + ts.tv_nsec / 1e3;
 }
 
+/*
+ * Something else running between two wakes of a sound thread: 64 KiB of
+ * data written and about 48 KiB of code run, more than either cache holds
+ * (16 KiB each), so the next calls find neither their code nor their data.
+ */
+#define E1(i) v += (v << 1) ^ (i);
+#define E8(i) E1(i) E1(i + 1) E1(i + 2) E1(i + 3) E1(i + 4) E1(i + 5) E1(i + 6) E1(i + 7)
+#define E64(i) E8(i) E8(i + 8) E8(i + 16) E8(i + 24) E8(i + 32) E8(i + 40) E8(i + 48) E8(i + 56)
+#define E512(i) E64(i) E64(i + 64) E64(i + 128) E64(i + 192) E64(i + 256) E64(i + 320) E64(i + 384) E64(i + 448)
+static volatile unsigned evict_sink;
+__attribute__((noinline, optnone)) static void evict(void)
+{
+	static unsigned char data[65536];
+	volatile unsigned v = evict_sink;
+
+	E512(0) E512(512) E512(1024) E512(1536) E512(2048) E512(2560) E512(3072) E512(3584)
+	memset(data, (int)v, sizeof(data));
+	evict_sink = v + data[v & 65535];
+}
+
 int card_open(unsigned long *bufp, unsigned long *perp);
 void card_close(void);
 
@@ -102,6 +122,39 @@ int main(int argc, char **argv)
 		for (k = 0; k < 16; k++)
 			printf(" %.1f", cnt[k] ? sum[k] / cnt[k] : 0.0);
 		printf("\n");
+	}
+	/*
+	 * As a sound thread meets it: asleep for a period, then ten calls
+	 * (alsa-lib's hwsync flags), the first timed apart from the other
+	 * nine; once with nothing in between, once with the caches taken
+	 * by other work (evict) before each burst.
+	 */
+	for (k = 0; k < 2; k++) {
+		double first = 0, rest = 0;
+		struct timespec nap = { 0, (long)(period * 1e9 / 44100) };
+		int bursts = 300, b, j;
+
+		memset(&sp, 0, sizeof(sp));
+		sp.flags = SNDRV_PCM_SYNC_PTR_APPL | SNDRV_PCM_SYNC_PTR_AVAIL_MIN;
+		ioctl(fd, SNDRV_PCM_IOCTL_SYNC_PTR, &sp);
+		sp.flags = SNDRV_PCM_SYNC_PTR_HWSYNC;
+		for (b = 0; b < bursts; b++) {
+			nanosleep(&nap, NULL);
+			if (k)
+				evict();
+			for (j = 0; j < 10; j++) {
+				t0 = now_us();
+				ioctl(fd, SNDRV_PCM_IOCTL_SYNC_PTR, &sp);
+				t1 = now_us();
+				if (j)
+					rest += t1 - t0;
+				else
+					first += t1 - t0;
+			}
+		}
+		printf("  bursts of ten after a period asleep%s: first call %.1f us, the other nine %.1f us each, mean %.1f us\n",
+		       k ? ", caches evicted" : "", first / bursts, rest / bursts / 9,
+		       (first + rest) / bursts / 10);
 	}
 	card_close();
 	return 0;

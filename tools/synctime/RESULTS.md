@@ -1,4 +1,4 @@
-# What one position read costs (SNDRV_PCM_IOCTL_SYNC_PTR), 2026-11-19
+# What one position read costs (SNDRV_PCM_IOCTL_SYNC_PTR)
 
 Measured on the iPod touch 2G, kernel #61 (n72-interim d5d37e337), with
 `synctime`: the built-in card playing silence directly (hw:0,0, 16384-frame
@@ -29,12 +29,39 @@ Reading:
   playing and the end of the list. That is pl08x_getbytes_chan() walking
   the LLI list (uncached memory) for the residue. On average 8 us of 19 at
   256-frame periods, 2 us of 13 at 1024.
-- No single stage is most of the cost. In a running player the same ioctl
-  costs about 37 us (n72prof: 57 % of the output thread's 11 % of the CPU
-  at 1,700 calls a second), about twice the tight loop: the thread wakes
-  every period with the caches cold. So what sound costs is set by the
-  number of wakes (the period) and the calls per wake (about ten, alsa-lib's
-  dmix), not by one slow function.
+- No single stage is most of the cost.
+
+## As a sound thread meets it
+
+A running player pays about 37 us for the same ioctl (n72prof: 57 % of the
+output thread's 11 % of the CPU at 1,700 calls a second), nearly twice the
+tight loop. `synctime` again, the card set up as dmix sets its slave (the
+kernel silences what was played at every pointer update:
+SYNCTIME_SILENCE=1), asleep for a period, then ten calls with alsa-lib's
+hwsync flags:
+
+| | 256-frame periods | 1024-frame periods |
+|---|---|---|
+| first call of a burst | 75.8 us | 72.9 us |
+| the other nine, each | 29.7 us | 22.1 us |
+| mean of the ten | 34.3 us | 27.1 us |
+| mean, caches evicted before each burst | 34.9 us | 27.9 us |
+| mean without the silence fill | 29.5 us | 22.7 us |
+
+- That accounts for the running player's figure: bursts after a sleep, with
+  the silence fill, cost 34 us a call.
+- It is not the caches. 64 KiB of data written and 48 KiB of code run
+  before each burst (more than either 16 KiB cache holds) add 0.6 us to the
+  mean. (An earlier version of this file said the caches were cold at each
+  wake: a guess, and wrong.)
+- The silence fill with its buffer sync adds 4 us to every call.
+- The first call after the sleep costs 66-82 us whatever the period and
+  with or without the silence fill. What is in those 45 us has not been
+  separated: the thread wakes about when the period interrupt comes, so
+  the interrupt's own work may fall into that call's time.
+- So what sound costs is the number of wakes (the period) times the calls
+  per wake (about ten, alsa-lib's dmix), each call 22-30 us and the first
+  about 75.
 
 What follows:
 
