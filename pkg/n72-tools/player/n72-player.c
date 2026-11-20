@@ -9,8 +9,8 @@
  * plane that takes NV12: scaled and colour-converted by the controller).
  * Upright, a decoded picture is shown where it is (its dma-buf imported);
  * turned for landscape, it is copied a quarter turn into one of two
- * buffers of our own (the controller cannot turn pictures; neither can the
- * scaler on this chip, see SCALER-HW.md). Sound goes to ALSA's default.
+ * buffers of our own (the controller cannot turn pictures, nor can the
+ * hardware scaler on this chip). Sound goes to ALSA's default.
  *
  * n72-player [--audio URI] [--title TITLE] FILE|URI: with --audio, the
  * sound comes from that stream (YouTube's separate audio), in the same
@@ -478,31 +478,10 @@ cpu:
 				stage = malloc(stage_size);
 			}
 			if (stage) {
-				gint64 t0 = g_get_monotonic_time();
-				static gint64 tsum, n;
-
 				turn8(dumb[d].map, dumb[d].pitch, GST_VIDEO_FRAME_PLANE_DATA(&f, 0),
 				      stage, sy, w, h, r);
-				if (n == 10 && getenv("N72_PLAYER_CHECK")) {
-					/* (the turned luma against the definition, once) */
-					int x, y, bad = 0;
-
-					for (y = 0; y < w; y++)
-						for (x = 0; x < h; x++) {
-							uint8_t want = r == 90 ? stage[x * sy + (w - 1 - y)]
-									       : stage[(h - 1 - x) * sy + y];
-
-							bad += dumb[d].map[y * dumb[d].pitch + x] != want;
-						}
-					fprintf(stderr, "n72-player: turn check: %d of %d luma pixels wrong\n",
-						bad, w * h);
-				}
 				turn16(dumb[d].map + dumb[d].pitch * w, dumb[d].pitch,
 				       GST_VIDEO_FRAME_PLANE_DATA(&f, 1), stage, sc, w / 2, h / 2, r);
-				tsum += g_get_monotonic_time() - t0;
-				if (++n == 100 && getenv("N72_PLAYER_DEBUG"))
-					fprintf(stderr, "n72-player: turn: %.2f ms a picture\n",
-						tsum / 100 / 1000.0);
 			}
 			gst_video_frame_unmap(&f);
 			fb = dumb[d].fb;
@@ -638,8 +617,8 @@ static void set_playing(gboolean on)
  * waits), so nothing is demuxed, parsed or decoded; only its download goes
  * on into the temporary file, as in front. So the pictures are on the iPod
  * when the player comes back, with or without the network by then.
- * Measured on the device (640x360, 2026-11-17): the sound alone 19.6 % of
- * the CPU; the pictures dropped instead of blocked 31.2 % (demuxed and
+ * Measured on the device (640x360): the sound alone takes ~19.6% of
+ * CPU; dropping pictures instead of blocking took ~31.2% (demuxed and
  * parsed for nothing). The sound's end is then the player's (on_audio_event:
  * the blocked picture sink never sees its stream's end).
  *
@@ -830,6 +809,16 @@ static void route_apply(const char *addr);
 static void route_apply_dev(const char *dev, const char *addr);
 
 static gint64 recover_until, recover_first;
+/*
+ * The Bluetooth device whose output just failed (a speaker gone, its link
+ * lost): not gone back to while the route still names it. n72-audio-route
+ * leaves its files for a while after the link is gone; going back to it at
+ * once failed again, three times in a row, and the third ended the player.
+ * Its route file going away, or naming another output, clears it: a device
+ * that connects again is used again, paused there as any change of output.
+ */
+static char route_failed[32];
+static char route_addr[32];
 static int recover_n;
 static gint64 last_pos = -1;		/* the last position known (ms) */
 
@@ -890,6 +879,8 @@ static gboolean on_bus(GstBus *bus, GstMessage *m, gpointer ud)
 				recover_n = 0;
 			}
 			if (++recover_n <= 3) {
+				if (route_addr[0])
+					snprintf(route_failed, sizeof(route_failed), "%s", route_addr);
 				fprintf(stderr, "n72-player: the sound output failed: to the built-in one\n");
 				recover_until = now + 3 * G_USEC_PER_SEC;
 				g_idle_add(recover_audio, NULL);
@@ -1005,9 +996,13 @@ static gboolean route_poll(gpointer ud)
 
 	(void)ud;
 	route_read(addr, sizeof(addr));
+	if (route_failed[0] && strcmp(addr, route_failed))
+		route_failed[0] = 0;	/* (gone from the route, or another output: usable again) */
 	/* (not while a failed output is being replaced: the route file may
-	 * still name the speaker that just went away) */
-	if (strcmp(addr, route_addr) && g_get_monotonic_time() >= recover_until)
+	 * still name the speaker that just went away; nor the one that failed,
+	 * until it has come again: route_failed) */
+	if (strcmp(addr, route_addr) && g_get_monotonic_time() >= recover_until &&
+	    (!route_failed[0] || strcmp(addr, route_failed)))
 		route_apply(addr);
 	return G_SOURCE_CONTINUE;
 }
