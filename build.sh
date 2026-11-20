@@ -96,6 +96,14 @@ build_programs() {
 sysroot_gst() {
 	[ -f /sysroot/usr/lib/pkgconfig/gstreamer-video-1.0.pc ] && [ -f /sysroot/usr/lib/pkgconfig/fdk-aac.pc ] && return 0
 	mkdir -p "$OUT/apk-cache"
+	# Offline first: the cached packages unpacked as they are. (apk's
+	# --no-network solve fails once the cached index has moved past the
+	# cached packages, and a download needs the user's OK.)
+	mkdir -p /sysroot
+	for f in "$OUT"/apk-cache/*.apk; do tar -xzf "$f" -C /sysroot 2>/dev/null || true; done
+	[ -f /sysroot/usr/lib/pkgconfig/gstreamer-video-1.0.pc ] && [ -f /sysroot/usr/lib/pkgconfig/fdk-aac.pc ] && return 0
+	[ "$N72_ALLOW_DOWNLOAD" = 1 ] ||
+		{ echo "sysroot_gst: the cached packages are not enough; N72_ALLOW_DOWNLOAD=1 fetches from the Alpine mirror"; exit 1; }
 	apk add --root /sysroot --arch armhf --no-scripts --cache-dir "$OUT/apk-cache" \
 		--keys-dir /usr/share/apk/keys/armhf --allow-untrusted \
 		--repository "$REPO" -X https://dl-cdn.alpinelinux.org/alpine/v3.24/main \
