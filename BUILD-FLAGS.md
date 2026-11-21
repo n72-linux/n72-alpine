@@ -43,14 +43,13 @@ rustc (opt-level) plus clang for OpenAL Soft.
 | RetroArch frontend | -O2 (clang) | norm; next on the PGO list (12.7 % of SNES play) |
 | n72-browser, n72-string, n72-tools, n72-player | -O2 (clang) | norm |
 | musl (aport) | -O2 | norm; memset/memcpy are assembly |
-| touchHLE | Rust release (opt-level 3), OpenAL Soft follows it | **off the norm**, plain -O2 never measured; PGO/LTO builds were no faster (n72/pgo/README). Moves to -O2 after an on-device A/B with identical altest checksums. |
+| touchHLE | -O2 (Rust opt-level 2 in n72/env.sh; OpenAL Soft follows it) | norm since 2026-11-21: -O3 measured no faster on Spore or altest, PGO/LTO builds neither (n72/pgo/README) |
 | bluez-alsa (aport) | Alpine's CFLAGS + -flto=auto | **off the norm**, inherited from Alpine's APKBUILD; under 1 % of CPU, so it stays until it is rebuilt for another reason |
 | stock Alpine packages (GStreamer, GLib, alsa-lib, ...) | Alpine's own | outside the rule unless they rank hot; rebuilding them is an aport like the others |
 
 ## Order of the remaining work
 
-1. touchHLE: -O2 build, A/B against the installed -O3 on Spore (main and
-   mixer thread ms/frame, altest checksums).
+1. (done 2026-11-21) touchHLE to -O2.
 2. RetroArch frontend: profile and A/B (PGO-PLAN.md, rank 2).
 3. Re-rank with perf on a current kernel (the 11-14 ranking was on #39):
    needs a perf build of the n72 branch.
