@@ -1,4 +1,6 @@
-# Profile-guided rebuilds of hot userspace (plan, 2026-11-14)
+# Profile-guided rebuilds of hot userspace
+
+(The flag rule itself, norm and exceptions, is in BUILD-FLAGS.md.)
 
 Queued behind current work: the text-jank and motion-wallpaper-paging
 reviews and merges, the n72-alpine.itb rebuild with kernel #39, and the
@@ -53,7 +55,7 @@ Rebuilt Alpine packages go into the n72 apk repository with an -r bump;
 n72-ui as usual. Device rules apply: slots through the orchestrator
 session, no tar at / or /root, panel off or as found at the end.
 
-## Ranking (2026-11-14, perf kernel = n72 8bd9cd20f + perf events, panel on)
+## Ranking (perf events, panel on)
 
 System-wide cpu-clock, share of all samples during each workload (the
 rest is idle and kernel). perf itself took up to ~30% during Spore.
