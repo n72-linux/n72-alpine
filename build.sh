@@ -144,7 +144,7 @@ sysroot_gst() {
 	done
 	[ -f "$SYSROOT/usr/lib/pkgconfig/gstreamer-video-1.0.pc" ] && [ -f "$SYSROOT/usr/lib/pkgconfig/fdk-aac.pc" ] && return 0
 	echo "sysroot_gst: $SYSROOT lacks gstreamer-dev gst-plugins-base-dev fdk-aac-dev mpg123-dev, and alpine-work/apk-cache does not have them"
-	echo "  (sh n72-alpine/toolchain/sysroot-add.sh PACKAGE... fetches from the Alpine mirror)"
+	echo "  (python3 -I n72-alpine/toolchain/sysroot-add.py --fetch PACKAGE... fetches from the Alpine mirror)"
 	exit 1
 }
 

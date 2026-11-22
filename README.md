@@ -4,14 +4,16 @@ Alpine Linux (armhf: ARMv6, VFP, hard float, musl) for the iPod touch 2G's
 Linux root on the NAND (`linux.img` on iOS's data volume). Our programs are
 apk packages in a local repository, signed with a key that stays on the Mac.
 
-Build environment: `n72-alpine/docker` (image `n72-alpine`), native
-aarch64 Alpine on the Mac. The kernel and U-Boot build there too, with
-`arm-none-eabi-gcc`; userland is cross-built with clang/lld against an armhf
-sysroot (`armv6-alpine-linux-musleabihf-gcc`).
+Build environment: everything is compiled on the Mac (`toolchain/README.md`:
+the cross GCC for userland, `toolchain/kernel.sh` and `toolchain/uboot.sh`
+for the kernel and U-Boot). Only the packing steps (`build.sh packages root
+image initramfs`, `aports/build-aport.sh`) still need Linux, for apk and
+abuild: the `n72-alpine/docker` image, which holds no compiler any more.
 
+    sh n72-alpine/build.sh                                  # compile, on the Mac
     docker build -t n72-alpine n72-alpine/docker
     docker run --rm --privileged n72-alpine n72-binfmt     # once per Docker VM boot
-    docker run --rm -v ~/n72-linux:/work n72-alpine bash n72-alpine/build.sh
+    docker run --rm -v ~/n72-linux:/work n72-alpine bash n72-alpine/build.sh packages root image initramfs
 
 Output in `alpine-work/`: `repo/armhf/` (packages + APKINDEX),
 `linux-root-alpine.strm.gz` (for `n72-img install`), `rootfs-alpine.tar.gz`.
