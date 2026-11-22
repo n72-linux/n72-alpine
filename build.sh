@@ -81,6 +81,7 @@ mkdir -p "$OUT" "$T"
 
 # ---------------------------------------------------------------- programs
 TOOLS_OUT="$OUT/tools"
+GLES_STAGE="$OUT/gles-stage"
 build_programs() {
 	[ -n "$MAC" ] || { echo "step programs: on the Mac (the compilers are there now)"; exit 1; }
 	[ -f "$KHDR/linux/types.h" ] || { echo "no kernel headers in $KHDR (sh n72-alpine/toolchain/kernel.sh headers)"; exit 1; }
@@ -88,6 +89,14 @@ build_programs() {
 	say "n72-gles"
 	make -C "$W/n72-gles" clean >/dev/null
 	make -C "$W/n72-gles" -j"$J" N72_CC="$N72_CC" KHDR="$KHDR" >/dev/null
+	# its installed tree, staged here: the packing container has no make
+	# and no compiler (stage_pkg n72-gles only copies this)
+	rm -rf "$GLES_STAGE"; mkdir -p "$GLES_STAGE/usr/bin"
+	make -C "$W/n72-gles" install N72_CC="$N72_CC" KHDR="$KHDR" DESTDIR="$GLES_STAGE" PREFIX=/usr >/dev/null
+	local gb=bin x; [ "$N72_CC" = clang ] && gb=bin-clang
+	for x in es1tri es1cube es1gears es1pixmap es1blendz es1gbm es1gbm.so; do
+		[ -x "$W/n72-gles/$gb/$x" ] && install -m 0755 "$W/n72-gles/$gb/$x" "$GLES_STAGE/usr/bin/"
+	done
 	say "n72-ui"
 	N72_CC="$N72_CC" KHDR="$KHDR" sh "$W/n72-ui/build.sh" | tail -1
 	say "device tools"
@@ -146,12 +155,10 @@ stage_pkg() {	# stage_pkg NAME: fill $STAGE/NAME with the package's files
 	[ -d "$A/pkg/$n/files" ] && cp -a "$A/pkg/$n/files/." "$d/"
 	case "$n" in
 	n72-gles)
-		make -C "$W/n72-gles" install DESTDIR="$d" PREFIX=/usr >/dev/null
-		mkdir -p "$d/usr/bin"
-		local x
-		for x in es1tri es1cube es1gears es1pixmap es1blendz es1gbm es1gbm.so; do
-			[ -x "$W/n72-gles/bin/$x" ] && install -m 0755 "$W/n72-gles/bin/$x" "$d/usr/bin/"
-		done ;;
+		# staged by the programs step on the Mac
+		[ -f "$GLES_STAGE/usr/lib/libn72gles.so.1" ] ||
+			{ echo "no n72-gles in $GLES_STAGE: bash n72-alpine/build.sh programs (on the Mac)"; exit 1; }
+		cp -a "$GLES_STAGE/." "$d/" ;;
 	n72-ui)
 		install -Dm 0755 "$W/n72-ui-build/n72-ui" "$d/usr/bin/n72-ui"
 		mkdir -p "$d/usr/share/n72-ui/apps"
