@@ -1,8 +1,8 @@
 # Building on the Mac
 
-Since 2026-11-22 everything that is compiled for the iPod touch 2G is
-compiled on the Mac, with GCC where GCC can build it and with clang for the
-rest. No container compiles anything any more.
+Everything that is compiled for the iPod touch 2G is compiled on the Mac,
+with GCC where GCC can build it and with clang for the rest. No container
+compiles anything any more.
 
     . n72-alpine/toolchain/env.sh        # PATH, CROSS, N72_SYSROOT, pkg-config
 
@@ -27,8 +27,7 @@ none; BUILD-FLAGS.md) and C23 (`-std=gnu23`; clang: gnu17). Its sysroot is
 
 `N72_CC=gcc|clang` chooses the compiler in n72-gles' Makefile, n72-ui's
 `build.sh`, `n72-alpine/build.sh`, `n72-retro/build.sh`,
-`n72-browser/build.sh`, `n72-ramboot/tools/vgp/build.sh` and touchHLE's
-`n72/env.sh`. The default is gcc.
+`n72-browser/build.sh` and touchHLE's `n72/env.sh`. The default is gcc.
 
 ### The C++ and gcc runtime
 
@@ -65,7 +64,7 @@ Nothing has to be installed on the iPod for a gcc 16 build to run.
 - **Rust (touchHLE)**: rustc is LLVM. Its C and C++ parts and the link use
   the cross gcc; `N72_CC=clang` gives the old all-LLVM build, which
   `n72/pgo/build.sh`'s profiled and LTO variants need.
-- **iOS-side programs (kloader, ios-tc/physread)**: Mach-O for armv6. GCC
+- **iOS-side programs (`n72-uboot-loader`, `ios-tc/physread`)**: Mach-O for armv6. GCC
   has no such target and macOS's own linker refuses armv6, so these stay
   clang + cctools ld64 + ldid in the `ios-armv6-tc` Docker image (the one
   image left; `ios-tc/ios-armv6-tc.image.tar.gz` is a saved copy of it,
@@ -115,15 +114,13 @@ the result's `readelf -d ... | grep NEEDED` with what the device has.
 ## Notes
 
 - GNU make is `gmake` (Homebrew); macOS's `make` is 3.81. GNU sed is `gsed`.
-- Kits for the iPod (`n72-retro/build.sh kit`) are packed on the Mac by
-  `roottar.py`: every entry 0:0, only the payload directory, `./` and
-  `root` refused. That keeps what the "container-made kits only" rule was
-  for, but the user has not confirmed Mac-made kits yet: the kit is written
-  as `n72-retro-kit.mac.tar.gz`, beside the last container-made
-  `n72-retro-kit.tar.gz`, and should be listed (`tar tvzf`) before it is
-  unpacked on the device.
+- Kits for the iPod (`n72-retro/build.sh kit`, the browser's phase 0 kit)
+  are packed on the Mac by `roottar.py`: every entry 0:0, only the payload
+  directory, no macOS metadata, `./` and `root` refused (macOS's own `tar`
+  is never used because it could alter `/root` ownership; kits are still
+  unpacked with `-C /root`).
 
-## What the output directories hold since 2026-11-22
+## What the output directories hold
 
 The usual output paths now hold **gcc 16.2 builds that have never run on
 the iPod**. The builds that were there (what the device has, or close to
@@ -133,7 +130,7 @@ it) were kept beside them:
 |---|---|
 | `n72-ui-build/` | `n72-ui-build.clang23/` (Mac clang 23, installed 53ce387) |
 | `n72-gles/build/`, `bin/` | `n72-gles/build.clang23/` |
-| `n72-retro-build/out/`, `debug/` | `out.container-2026-11/`, `debug.container-2026-11/`; kit `n72-retro-kit.tar.gz` |
+| `n72-retro-build/out/`, `debug/`, `n72-retro-kit.tar.gz` | `out.container-2026-11/`, `debug.container-2026-11/`, `n72-retro-kit.container-2026-11.tar.gz` |
 | `n72-browser-build/out/`, `debug/` | `out.container-2026-11/`, `debug.container-2026-11/` |
 | `alpine-work/tools/`, `gst-amc/`, `gles-stage/` | not kept: the last packages in `alpine-work/repo/armhf` (n72-tools, n72-gles) have them |
 | `touchHLE/target/n72-gcc/` | `touchHLE/target/arm-unknown-linux-musleabihf/` is untouched (clang, c1c8834) |
