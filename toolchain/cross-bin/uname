@@ -1,0 +1,14 @@
+#!/bin/sh
+# uname as the iPod would answer it. Build systems that ask uname what they
+# are building for (RetroArch's configure, the libretro cores' makefiles)
+# get this one first on PATH during a cross build on the Mac: without it
+# they configure for Darwin. Not on PATH otherwise (see env.sh).
+case "$1" in
+-s|"") echo Linux ;;
+-m|-p) echo armv6l ;;
+-r) echo 6.14.0 ;;
+-o) echo Linux ;;
+-n) echo ipod-n72 ;;
+-a) echo "Linux ipod-n72 6.14.0 #1 PREEMPT armv6l Linux" ;;
+*) echo Linux ;;
+esac

@@ -20,15 +20,33 @@ frame is close to 16.7 ms.
 
 ## Compiler
 
-`armv6-alpine-linux-musleabihf-gcc` in the n72-alpine image is clang 22
-(a wrapper). n72-ui, n72-gles, n72-browser, n72-string, the RetroArch
-frontend and the n72-alpine tools are built with it, so their -O2 is
-clang -O2. Real gcc (Alpine armhf gcc 15.2, under qemu in an armhf root)
-builds the game cores (n72-retro/tools/variants-gcc.sh) and the aports.
-gcc -O2 beat clang -O2 by 8-11 % on the cores. Moving a clang-built hot
-program to gcc is an A/B like the others, not a default: its clang profile
-(n72-ui, n72-gles) would have to be made again as a gcc one. touchHLE is
-rustc (opt-level) plus clang for OpenAL Soft.
+Since 2026-11-22 everything is compiled on the Mac (toolchain/README.md),
+with GCC wherever GCC can build it (the user's instruction of that day):
+
+- `armv6-alpine-linux-musleabihf-gcc` is now really gcc: GCC 16.2.0 with
+  GNU binutils 2.47, built from source against the Alpine armhf sysroot.
+  It is the default compiler of every build script (`N72_CC=gcc`).
+- `armv6-alpine-linux-musleabihf-clang` is Homebrew clang (LLVM 23) + lld
+  (`N72_CC=clang`): for what gcc cannot build (touchHLE's Rust is rustc)
+  and for the builds whose profile is clang's.
+- Kernel and U-Boot: Homebrew `arm-none-eabi-gcc` 16.2.0.
+
+Before that, `...-gcc` in the n72-alpine image was a clang 22 wrapper
+(n72-ui, n72-gles, n72-browser, n72-string, the RetroArch frontend and the
+n72-alpine tools were clang -O2), and real gcc was Alpine armhf gcc 15.2
+under qemu (the game cores, the aports). gcc -O2 beat clang -O2 by 8-11 %
+on the cores.
+
+**A profile belongs to its compiler.** The table below is what is installed
+and measured, and the installed binaries are still the old compilers'
+builds. A gcc 16 build of a profiled program has no profile yet: n72-ui
+and libn72gles would need gcc profiles from the device (their build files
+have the gcc path: `PGO_GEN=1`, then `pgo/gcc/*.gcda`), the cores new ones
+in `n72-retro/pgo-gcc16` (gcc 16 rejects gcc 15.2's `.gcda`). Until then
+gcc builds of those are -O2 without a profile, `N72_CC=clang` gives the
+profiled clang builds, and which one goes on the device is an A/B like any
+other. touchHLE is rustc (opt-level) plus the cross gcc for OpenAL Soft
+(clang before; `N72_CC=clang` for its profiled variants).
 
 ## Where each build stands
 

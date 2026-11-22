@@ -1,0 +1,18 @@
+#!/bin/sh
+# clang for the iPod touch 2G (ARM1176: ARMv6KZ, VFPv2, hard float, musl)
+# against the Alpine armhf sysroot, linking with lld: Homebrew's ld.lld when
+# the lld formula is installed, else rustup's rust-lld (gcc-ld/ld.lld).
+# crt files and libgcc are Alpine's gcc 15.2 ones from the sysroot, so a
+# clang-built program needs nothing from toolchain/gcc-*.
+# Invoked as ...-clang++ it is clang++.
+H=$(cd "$(dirname "$0")" && pwd)
+SYSROOT=${N72_SYSROOT:-$H/../../../alpine-work/sysroot-armhf}
+BREW=${HOMEBREW_PREFIX:-/opt/homebrew}
+CLANG=${N72_CLANG:-$BREW/opt/llvm/bin/clang}
+case "$(basename "$0")" in *++) CLANG=$CLANG++ ;; esac
+if [ -x "$BREW/opt/lld/bin/ld.lld" ]; then LLD="-B$BREW/opt/lld/bin"
+else LLD="-B${N72_RUSTLIB:-$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin}/gcc-ld"; fi
+exec "$CLANG" --target=armv6-alpine-linux-musleabihf --sysroot="$SYSROOT" \
+	-mcpu=arm1176jzf-s -mfpu=vfpv2 -mfloat-abi=hard \
+	"$LLD" -fuse-ld=lld \
+	-Wno-unused-command-line-argument "$@"

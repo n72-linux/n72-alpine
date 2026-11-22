@@ -1,0 +1,3 @@
+#!/bin/sh
+# macOS has no nproc; our build scripts call it.
+exec sysctl -n hw.ncpu

@@ -1,14 +1,20 @@
 #!/bin/bash
 # Alpine Linux for the iPod touch 2G (N72): our programs as apk packages and
-# the root file system for linux.img, built in the n72-alpine container
-# (n72-alpine/docker). Everything happens inside one container run,
-# so ownership, device nodes and setuid bits never pass through the Mac's
-# file system; only the packages and the image stream are written back.
+# the root file system for linux.img.
 #
+# Compiling happens on the Mac (since 2026-11-22; toolchain/README.md):
+#   bash n72-alpine/build.sh programs      # the cross gcc; N72_CC=clang for clang
+#   bash n72-alpine/build.sh itb           # with the kernel of toolchain/kernel.sh
+# Packing does not: apk (mkpkg, mkndx, add --root), root ownership, device
+# nodes and the packages' armhf scripts need Linux. Those steps run in the
+# small n72-alpine container (n72-alpine/docker: apk, e2fsprogs, qemu-arm, no
+# compilers), on what the Mac built, in one run, so ownership never passes
+# through the Mac's file system:
 #   docker run --rm --privileged n72-alpine n72-binfmt      # once per Docker VM boot
-#   docker run --rm -v ~/n72-linux:/work n72-alpine bash n72-alpine/build.sh [STEPS]
+#   docker run --rm -v ~/n72-linux:/work n72-alpine bash n72-alpine/build.sh packages root image initramfs
 #
-# STEPS (default: all): programs packages root image initramfs itb
+# STEPS (default on the Mac: programs itb; in the container: packages root
+# image initramfs):
 #   programs  n72-gles, n72-ui and the device tools for armhf (musl, hard float)
 #   packages  n72-base n72-gles n72-ui n72-tools n72-firmware n72-browser -> alpine-work/repo/armhf
 #   root      Alpine + our packages + this iPod's settings (in the container)
@@ -26,23 +32,47 @@
 # blobs: the n72-firmware package is for this iPod only, never published).
 set -eo pipefail
 
-W=/work
-A="$W/n72-alpine"
+A=$(cd "$(dirname "$0")" && pwd)
+W=$(cd "$A/.." && pwd)
 OUT="$W/alpine-work"
 REPO="$OUT/repo"
 ARCH=armhf
 ALPINE_VER=3.24
 CROSS=armv6-alpine-linux-musleabihf-
-CC=${CROSS}gcc
-KHDR="$W/linux-build-alpine/usr/include"
 IMG_MIB=${IMG_MIB:-2048}
 N72_TZ=${N72_TZ:-UTC0}
-T=/tmp/n72		# in the container, not on the Mac
-STAGE="$T/stage"
-ROOT="$T/root"
 KEY="$W/n72-apk-key.rsa"
 KEYNAME=n72-local.rsa.pub
-STEPS="${*:-programs packages root image initramfs itb}"
+if [ "$(uname -s)" = Darwin ]; then
+	MAC=1
+	command -v "${CROSS}gcc" >/dev/null || . "$A/toolchain/env.sh"
+	SYSROOT=$N72_SYSROOT
+	T="$OUT/tmp"		# only the itb's parts: nothing that needs an owner
+	STEPS="${*:-programs itb}"
+	J=$(sysctl -n hw.ncpu)
+else
+	MAC=
+	SYSROOT=${N72_SYSROOT:-/sysroot}
+	T=/tmp/n72		# in the container, not on the Mac
+	STEPS="${*:-packages root image initramfs}"
+	J=$(nproc)
+fi
+N72_CC=${N72_CC:-gcc}
+CC=${CROSS}$N72_CC
+# kernel uapi headers and the kernel itself: the Mac's build (toolchain/kernel.sh)
+# when there is one, else the last container build
+KBUILD=${KBUILD:-$W/linux-build-mac}
+[ -f "$KBUILD/arch/arm/boot/zImage" ] || KBUILD="$W/linux-build-alpine"
+KHDR=${KHDR:-$KBUILD/usr/include}
+[ -f "$KHDR/linux/types.h" ] || KHDR="$W/linux-build-alpine/usr/include"
+STAGE="$T/stage"
+ROOT="$T/root"
+size_of() { wc -c < "$1" | tr -d ' '; }
+linux_only() {
+	[ -z "$MAC" ] && command -v apk >/dev/null && return 0
+	echo "step $1 needs Linux with apk-tools (see the head of this file): run it in the n72-alpine container"
+	exit 1
+}
 VERSION="0.$(date -u +%Y%m%d).$((10#$(date -u +%H%M)))"
 
 say() { printf '\n== %s\n' "$*"; }
@@ -52,12 +82,14 @@ mkdir -p "$OUT" "$T"
 # ---------------------------------------------------------------- programs
 TOOLS_OUT="$OUT/tools"
 build_programs() {
-	[ -f "$KHDR/linux/types.h" ] || { echo "no kernel headers in $KHDR (make O=../linux-build-alpine ARCH=arm headers)"; exit 1; }
+	[ -n "$MAC" ] || { echo "step programs: on the Mac (the compilers are there now)"; exit 1; }
+	[ -f "$KHDR/linux/types.h" ] || { echo "no kernel headers in $KHDR (sh n72-alpine/toolchain/kernel.sh headers)"; exit 1; }
+	say "compiler: $($CC --version | head -1)"
 	say "n72-gles"
 	make -C "$W/n72-gles" clean >/dev/null
-	make -C "$W/n72-gles" -j"$(nproc)" >/dev/null
+	make -C "$W/n72-gles" -j"$J" N72_CC="$N72_CC" KHDR="$KHDR" >/dev/null
 	say "n72-ui"
-	sh "$W/n72-ui/build.sh" | tail -1
+	N72_CC="$N72_CC" KHDR="$KHDR" sh "$W/n72-ui/build.sh" | tail -1
 	say "device tools"
 	mkdir -p "$TOOLS_OUT"
 	local f
@@ -77,14 +109,14 @@ build_programs() {
 	say "n72-player"
 	sysroot_gst
 	$CC -O2 -Wall -idirafter "$KHDR" -o "$TOOLS_OUT/n72-player" "$A/pkg/n72-tools/player/n72-player.c" \
-		$(PKG_CONFIG_SYSROOT_DIR=/sysroot PKG_CONFIG_LIBDIR=/sysroot/usr/lib/pkgconfig:/sysroot/usr/share/pkgconfig \
+		$(PKG_CONFIG_SYSROOT_DIR=$SYSROOT PKG_CONFIG_LIBDIR=$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig \
 		  pkg-config --cflags --libs gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-allocators-1.0 libdrm)
 	${CROSS}strip "$TOOLS_OUT/n72-player"
 	# amcdec: GStreamer decoder on the AMC audio coprocessor (/dev/amc)
 	say "gst-amc"
 	mkdir -p "$OUT/gst-amc"
 	$CC -O2 -Wall -fPIC -shared -idirafter "$KHDR" -o "$OUT/gst-amc/libgstamc.so" "$A/pkg/n72-tools/gst/gstamcdec.c" \
-		$(PKG_CONFIG_SYSROOT_DIR=/sysroot PKG_CONFIG_LIBDIR=/sysroot/usr/lib/pkgconfig:/sysroot/usr/share/pkgconfig \
+		$(PKG_CONFIG_SYSROOT_DIR=$SYSROOT PKG_CONFIG_LIBDIR=$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig \
 		  pkg-config --cflags --libs gstreamer-1.0 gstreamer-base-1.0 gstreamer-audio-1.0 fdk-aac libmpg123)
 	${CROSS}strip "$OUT/gst-amc/libgstamc.so"
 	ls "$TOOLS_OUT"
@@ -94,21 +126,17 @@ build_programs() {
 # lean gst-plugins-base-dev (Alpine's pulls in Mesa); packages cached in
 # alpine-work/apk-cache, so later builds need no network.
 sysroot_gst() {
-	[ -f /sysroot/usr/lib/pkgconfig/gstreamer-video-1.0.pc ] && [ -f /sysroot/usr/lib/pkgconfig/fdk-aac.pc ] && return 0
-	mkdir -p "$OUT/apk-cache"
-	# Offline first: the cached packages unpacked as they are. (apk's
-	# --no-network solve fails once the cached index has moved past the
-	# cached packages, and a download needs the user's OK.)
-	mkdir -p /sysroot
-	for f in "$OUT"/apk-cache/*.apk; do tar -xzf "$f" -C /sysroot 2>/dev/null || true; done
-	[ -f /sysroot/usr/lib/pkgconfig/gstreamer-video-1.0.pc ] && [ -f /sysroot/usr/lib/pkgconfig/fdk-aac.pc ] && return 0
-	[ "$N72_ALLOW_DOWNLOAD" = 1 ] ||
-		{ echo "sysroot_gst: the cached packages are not enough; N72_ALLOW_DOWNLOAD=1 fetches from the Alpine mirror"; exit 1; }
-	apk add --root /sysroot --arch armhf --no-scripts --cache-dir "$OUT/apk-cache" \
-		--keys-dir /usr/share/apk/keys/armhf --allow-untrusted \
-		--repository "$REPO" -X https://dl-cdn.alpinelinux.org/alpine/v3.24/main \
-		-X https://dl-cdn.alpinelinux.org/alpine/v3.24/community \
-		gstreamer-dev gst-plugins-base-dev fdk-aac-dev mpg123-dev >/dev/null
+	[ -f "$SYSROOT/usr/lib/pkgconfig/gstreamer-video-1.0.pc" ] && [ -f "$SYSROOT/usr/lib/pkgconfig/fdk-aac.pc" ] && return 0
+	# The cached packages unpacked as they are (an .apk is a tar.gz; no
+	# apk needed, so this works on the Mac).
+	mkdir -p "$SYSROOT"
+	for f in "$OUT"/apk-cache/*.apk; do
+		tar -xzf "$f" -C "$SYSROOT" --exclude '.PKGINFO' --exclude '.SIGN.*' --exclude '.pre-*' --exclude '.post-*' --exclude '.trigger' 2>/dev/null || true
+	done
+	[ -f "$SYSROOT/usr/lib/pkgconfig/gstreamer-video-1.0.pc" ] && [ -f "$SYSROOT/usr/lib/pkgconfig/fdk-aac.pc" ] && return 0
+	echo "sysroot_gst: $SYSROOT lacks gstreamer-dev gst-plugins-base-dev fdk-aac-dev mpg123-dev, and alpine-work/apk-cache does not have them"
+	echo "  (sh n72-alpine/toolchain/sysroot-add.sh PACKAGE... fetches from the Alpine mirror)"
+	exit 1
 }
 
 # ---------------------------------------------------------------- packages
@@ -173,6 +201,7 @@ mkpkg() {	# mkpkg NAME DESCRIPTION [extra -I fields...]
 }
 
 build_packages() {
+	linux_only packages
 	if [ ! -f "$KEY" ]; then
 		say "new signing key $KEY"
 		openssl genrsa -out "$KEY" 2048 2>/dev/null
@@ -213,6 +242,7 @@ WORLD="alpine-base busybox-mdev-openrc busybox-extras iproute2-minimal
 	n72-base n72-gles n72-ui n72-tools n72-firmware n72-browser"
 
 build_root() {
+	linux_only root
 	say "root: Alpine $ALPINE_VER $ARCH"
 	# apk runs the packages' scripts in the root: armhf programs need qemu-arm
 	"$TOOLS_OUT/n72-img" --help >/dev/null 2>&1; [ $? -ne 126 ] ||
@@ -312,6 +342,7 @@ configure_root() {
 
 # ------------------------------------------------------------------- image
 build_image() {
+	linux_only image
 	say "image: ext4, $IMG_MIB MiB"
 	[ -x "$ROOT/sbin/init" ] || { echo "no root in $ROOT (step root first, same run)"; exit 1; }
 	(cd "$ROOT" && tar -czf "$OUT/rootfs-alpine.tar.gz" --numeric-owner .)
@@ -331,6 +362,7 @@ build_image() {
 
 # --------------------------------------------------------------- initramfs
 build_initramfs() {
+	linux_only initramfs
 	say "initramfs (rescue system)"
 	local I="$T/initramfs"
 	rm -rf "$I"; mkdir -p "$I/etc/apk/keys"
@@ -361,25 +393,34 @@ build_initramfs() {
 	fi
 	chown -R 0:0 "$I"
 	(cd "$I" && find . | cpio -o -H newc --quiet | gzip -9) > "$OUT/initramfs-alpine.cpio.gz"
-	echo "$(du -sh "$I" | cut -f1) -> $(stat -c %s "$OUT/initramfs-alpine.cpio.gz") bytes"
+	echo "$(du -sh "$I" | cut -f1) -> $(size_of "$OUT/initramfs-alpine.cpio.gz") bytes"
 }
 
 # --------------------------------------------------------------------- itb
 build_itb() {
 	say "itb"
-	local K="$W/linux-build-alpine/arch/arm/boot" D="$T/itb"
-	[ -f "$K/zImage" ] || { echo "no $K/zImage: build the kernel first"; exit 1; }
+	local K="$KBUILD/arch/arm/boot" D="$T/itb" mk
+	[ -f "$K/zImage" ] || { echo "no $K/zImage: build the kernel first (sh n72-alpine/toolchain/kernel.sh)"; exit 1; }
+	[ -f "$OUT/initramfs-alpine.cpio.gz" ] || { echo "no $OUT/initramfs-alpine.cpio.gz (step initramfs, in the container)"; exit 1; }
+	# mkimage: the system's, or the one a U-Boot build left; it runs dtc,
+	# which the kernel build has
+	mk=$(command -v mkimage || true)
+	[ -n "$mk" ] || for mk in "$W"/u-boot-n72/build-n72*/tools/mkimage ""; do [ -x "$mk" ] && break; done
+	[ -n "$mk" ] || { echo "no mkimage: build u-boot-n72 (its tools/mkimage) or brew install u-boot-tools"; exit 1; }
+	command -v dtc >/dev/null || PATH="$KBUILD/scripts/dtc:$PATH"
+	command -v dtc >/dev/null || { echo "no dtc (the kernel build has scripts/dtc/dtc)"; exit 1; }
+	echo "kernel #$(cat "$KBUILD/.version" 2>/dev/null) from $KBUILD"
 	rm -rf "$D"; mkdir -p "$D"
 	cp "$K/zImage" "$D/zImage-n72"
 	cp "$K/dts/samsung/s5l8720-n72.dtb" "$D/s5l8720-n72.dtb"
 	cp "$OUT/initramfs-alpine.cpio.gz" "$D/initramfs-n72.cpio.gz"
 	cp "$W/linux-s5l87xx/freemyipod/kernel_fdt_n72.its" "$D/"
-	(cd "$D" && mkimage -f kernel_fdt_n72.its "$OUT/n72-alpine.itb" >/dev/null)
-	local n; n=$(stat -c %s "$OUT/n72-alpine.itb")
-	echo "n72-alpine.itb: $n bytes (U-Boot's DFU limit: 16777216)"
+	(cd "$D" && "$mk" -f kernel_fdt_n72.its "${ITB:-$OUT/n72-alpine.itb}" >/dev/null)
+	local n; n=$(size_of "${ITB:-$OUT/n72-alpine.itb}")
+	echo "${ITB:-$OUT/n72-alpine.itb}: $n bytes (U-Boot's DFU limit: 16777216)"
 	[ "$n" -lt 16777216 ] || { echo "too big for DFU"; exit 1; }
 	# what n72-kexec fetches, beside the itb
-	cp "$D/zImage-n72" "$D/s5l8720-n72.dtb" "$OUT/"
+	[ -n "$ITB" ] || cp "$D/zImage-n72" "$D/s5l8720-n72.dtb" "$OUT/"
 }
 
 has_step programs && build_programs

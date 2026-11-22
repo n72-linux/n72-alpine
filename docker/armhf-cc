@@ -1,7 +1,0 @@
-#!/bin/sh
-# armv6-alpine-linux-musleabihf-gcc: clang for the iPod touch 2G's ARM1176
-# (ARMv6, VFPv2, hard float, musl), with gcc's crt files and libgcc from
-# the Alpine armhf sysroot. Accepts gcc's command line.
-exec clang --target=armv6-alpine-linux-musleabihf --sysroot="${N72_SYSROOT:-/sysroot}" \
-	-mcpu=arm1176jzf-s -mfpu=vfpv2 -mfloat-abi=hard -fuse-ld=lld \
-	-Wno-unused-command-line-argument "$@"
