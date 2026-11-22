@@ -73,8 +73,8 @@ Nothing has to be installed on the iPod for a gcc 16 build to run.
 - **Profile-guided builds, until the profiles are made again.** A profile
   belongs to the compiler that wrote it. n72-ui and libn72gles have clang
   profiles (`pgo/*.profdata`): their gcc builds are -O2 (+ LTO for n72-ui)
-  without a profile, and `N72_CC=clang` still gives the profiled builds
-  that are on the device. The cores' profiles in `n72-retro/pgo` are gcc
+  without a profile, and `N72_CC=clang` gives the profiled clang builds
+  (the kind that is on the device). The cores' profiles in `n72-retro/pgo` are gcc
   15.2's; gcc 16 cannot read them, so fceumm, snes9x2005 and snes9x2002
   build at plain -O2 until `n72-retro/pgo-gcc16/` exists. Training needs the
   device, or qemu-arm on Linux for the cores. Whether a gcc build replaces a
@@ -115,11 +115,34 @@ the result's `readelf -d ... | grep NEEDED` with what the device has.
 ## Notes
 
 - GNU make is `gmake` (Homebrew); macOS's `make` is 3.81. GNU sed is `gsed`.
-- Kits for the iPod (`n72-retro/build.sh kit`) are now packed on the Mac by
+- Kits for the iPod (`n72-retro/build.sh kit`) are packed on the Mac by
   `roottar.py`: every entry 0:0, only the payload directory, `./` and
   `root` refused. That keeps what the "container-made kits only" rule was
-  for; the first such kit should still be listed (`tar tvzf`) before it is
+  for, but the user has not confirmed Mac-made kits yet: the kit is written
+  as `n72-retro-kit.mac.tar.gz`, beside the last container-made
+  `n72-retro-kit.tar.gz`, and should be listed (`tar tvzf`) before it is
   unpacked on the device.
+
+## What the output directories hold since 2026-11-22
+
+The usual output paths now hold **gcc 16.2 builds that have never run on
+the iPod**. The builds that were there (what the device has, or close to
+it) were kept beside them:
+
+| output (gcc 16.2, untested) | the earlier build |
+|---|---|
+| `n72-ui-build/` | `n72-ui-build.clang23/` (Mac clang 23, installed 53ce387) |
+| `n72-gles/build/`, `bin/` | `n72-gles/build.clang23/` |
+| `n72-retro-build/out/`, `debug/` | `out.container-2026-11/`, `debug.container-2026-11/`; kit `n72-retro-kit.tar.gz` |
+| `n72-browser-build/out/`, `debug/` | `out.container-2026-11/`, `debug.container-2026-11/` |
+| `alpine-work/tools/`, `gst-amc/`, `gles-stage/` | not kept: the last packages in `alpine-work/repo/armhf` (n72-tools, n72-gles) have them |
+| `touchHLE/target/n72-gcc/` | `touchHLE/target/arm-unknown-linux-musleabihf/` is untouched (clang, c1c8834) |
+| `linux-build-mac/` (#72, same source as #70) | `linux-build-alpine/` (#70, the default kernel); `alpine-work/n72-alpine.itb` is untouched, the Mac-built test image is `toolchain/n72-mac-test.itb` |
+
+`N72_CC=clang` builds go to their own directories (`n72-ui-build-clang/`,
+`n72-gles/build-clang/`). Checked against the installed n72-ui: 311 of its
+313 objects come out byte for byte the same; the two that differ (main.o,
+mbx_gpu.o) include sources that changed after that build.
 - The kernel build prints `find: -printf: unknown primary` once (macOS
   find, in `usr/gen_initramfs.sh` for the empty built-in initramfs); the
   image is not affected (`brew install findutils` silences it: kernel.sh
