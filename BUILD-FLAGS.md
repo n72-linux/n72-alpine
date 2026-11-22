@@ -1,4 +1,4 @@
-# Optimisation flags (the rule since 2026-11-21)
+# Optimisation flags
 
 **Norm: -O2.** Every program and library we build is built at -O2 with its
 usual compiler, no LTO and no profile, unless it is on the exception list
@@ -14,14 +14,14 @@ fastest build is kept, and the results go in that project's notes.
 
 Why: on the ARM1176 (16 KiB instruction cache) -O3 and LTO make code
 bigger and often slower; the profile is what lets -O3 pay, by keeping its
-extra code to the hot loops. Measured 2026-11-14 to 11-17: plain -O2 is
+extra code to the hot loops. Measurements show plain -O2 is
 5-10 % behind the best build of each game core, which only matters where a
 frame is close to 16.7 ms.
 
 ## Compiler
 
-Since 2026-11-22 everything is compiled on the Mac (toolchain/README.md),
-with GCC wherever GCC can build it (the user's instruction of that day):
+Everything is compiled on the Mac (toolchain/README.md), with GCC wherever
+GCC can build it:
 
 - `armv6-alpine-linux-musleabihf-gcc` is now really gcc: GCC 16.2.0 with
   GNU binutils 2.47, built from source against the Alpine armhf sysroot.
@@ -48,6 +48,14 @@ profiled clang builds, and which one goes on the device is an A/B like any
 other. touchHLE is rustc (opt-level) plus the cross gcc for OpenAL Soft
 (clang before; `N72_CC=clang` for its profiled variants).
 
+**Stack protector.** The cross gcc has Alpine's defaults, among them
+`-fstack-protector-strong`; Homebrew clang has not. So the gcc builds of
+what clang built before now carry stack checks that the installed builds
+do not: 522 guarded functions in n72-ui (46 before, all in musl's own
+objects), 78 in libn72gles (0 before). The cores were already built that
+way by Alpine's gcc. Whether `-fno-stack-protector` belongs in the hot
+builds' flags is part of their A/B; nothing was changed for it.
+
 ## Where each build stands
 
 | build | flags | status |
@@ -61,13 +69,13 @@ other. touchHLE is rustc (opt-level) plus the cross gcc for OpenAL Soft
 | RetroArch frontend | -O2 (clang) | norm; next on the PGO list (12.7 % of SNES play) |
 | n72-browser, n72-string, n72-tools, n72-player | -O2 (clang) | norm |
 | musl (aport) | -O2 | norm; memset/memcpy are assembly |
-| touchHLE | -O2 (Rust opt-level 2 in n72/env.sh; OpenAL Soft follows it) | norm since 2026-11-21: -O3 measured no faster on Spore or altest, PGO/LTO builds neither (n72/pgo/README) |
+| touchHLE | -O2 (Rust opt-level 2 in n72/env.sh; OpenAL Soft follows it) | norm: -O3 measured no faster on Spore or altest, PGO/LTO builds neither (n72/pgo/README) |
 | bluez-alsa (aport) | Alpine's CFLAGS + -flto=auto | **off the norm**, inherited from Alpine's APKBUILD; under 1 % of CPU, so it stays until it is rebuilt for another reason |
 | stock Alpine packages (GStreamer, GLib, alsa-lib, ...) | Alpine's own | outside the rule unless they rank hot; rebuilding them is an aport like the others |
 
 ## Order of the remaining work
 
-1. (done 2026-11-21) touchHLE to -O2.
+1. (done) touchHLE to -O2.
 2. RetroArch frontend: profile and A/B (PGO-PLAN.md, rank 2).
 3. Re-rank with perf on a current kernel (the 11-14 ranking was on #39):
    needs a perf build of the n72 branch.

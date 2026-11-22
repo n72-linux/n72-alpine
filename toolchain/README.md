@@ -20,7 +20,9 @@ rest. No container compiles anything any more.
 The cross gcc is configured the way Alpine configures its own armhf gcc
 (same `--with-arch/-tune/-fpu/-float`, PIE and stack protector by default,
 libstdc++ without symbol versions), so it needs no `-mcpu` flags and its
-objects link with Alpine's libraries. Its sysroot is
+objects link with Alpine's libraries. Two defaults differ from the clang
+wrapper's and show in what it builds: `-fstack-protector-strong` (clang:
+none; BUILD-FLAGS.md) and C23 (`-std=gnu23`; clang: gnu17). Its sysroot is
 `alpine-work/sysroot-armhf` (through a link in the prefix).
 
 `N72_CC=gcc|clang` chooses the compiler in n72-gles' Makefile, n72-ui's
@@ -99,6 +101,17 @@ Nothing has to be installed on the iPod for a gcc 16 build to run.
 - `bin/`                the clang wrapper, `nproc`
 - `cross-bin/uname`     uname as the iPod answers it, for cross builds whose build systems ask uname (RetroArch, the cores)
 
+## The sysroot is shared and bigger than the container's was
+
+`alpine-work/sysroot-armhf` now also holds the GStreamer `-dev` packages
+and what they depend on (`sysroot-add.py`; the container unpacked those
+into a `/sysroot` that was thrown away after each run). A build system that
+looks for optional libraries finds more than it used to, and would link
+them: RetroArch found liblzma (xdelta), libnsfb found wayland-client. Both
+are switched off explicitly in their build scripts now. After adding
+packages to the sysroot, or porting another autodetecting build, compare
+the result's `readelf -d ... | grep NEEDED` with what the device has.
+
 ## Notes
 
 - GNU make is `gmake` (Homebrew); macOS's `make` is 3.81. GNU sed is `gsed`.
@@ -109,4 +122,8 @@ Nothing has to be installed on the iPod for a gcc 16 build to run.
   unpacked on the device.
 - The kernel build prints `find: -printf: unknown primary` once (macOS
   find, in `usr/gen_initramfs.sh` for the empty built-in initramfs); the
-  image is not affected.
+  image is not affected (`brew install findutils` silences it: kernel.sh
+  uses GNU find when it is there).
+- Do not edit a build script while it runs: sh reads it as it goes.
+- Nothing built here has been run: macOS has no qemu-arm, and the first
+  gcc 16 binaries still have to be tried on the iPod.
