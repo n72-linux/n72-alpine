@@ -16,7 +16,8 @@
 # STEPS (default on the Mac: programs itb; in the container: packages root
 # image initramfs):
 #   programs  n72-gles, n72-ui and the device tools for armhf (musl, hard float)
-#   packages  n72-base n72-gles n72-ui n72-tools n72-firmware n72-browser -> alpine-work/repo/armhf
+#   packages  n72-base n72-gles n72-ui n72-tools n72-firmware n72-browser n72-debug
+#             -> alpine-work/repo/armhf
 #   root      Alpine + our packages + this iPod's settings (in the container)
 #   image     ext4 of IMG_MIB (the size of linux.img on iOS), its install stream
 #             -> alpine-work/linux-root-alpine.strm.gz, and the tree as
@@ -82,6 +83,12 @@ mkdir -p "$OUT" "$T"
 # ---------------------------------------------------------------- programs
 TOOLS_OUT="$OUT/tools"
 GLES_STAGE="$OUT/gles-stage"
+# Bring-up diagnostics: built by the programs step like the rest, packed
+# into n72-debug instead of n72-tools and n72-gles. Nothing on the system
+# runs them (n72-ui, n72-player and the init scripts call none of them).
+DEBUG_TOOLS="n72-vplane n72amc n72amcdec n72amcenc n72amcmix n72h264 n72mpvd n72scale n72shell n72touch n72vlayer"
+GLES_DEMOS="es1tri es1cube es1gears es1pixmap es1blendz es1gbm es1gbm.so"
+is_debug_tool() { case " $DEBUG_TOOLS " in *" $1 "*) return 0;; esac; return 1; }
 build_programs() {
 	[ -n "$MAC" ] || { echo "step programs: on the Mac (the compilers are there now)"; exit 1; }
 	[ -f "$KHDR/linux/types.h" ] || { echo "no kernel headers in $KHDR (sh n72-alpine/toolchain/kernel.sh headers)"; exit 1; }
@@ -94,7 +101,7 @@ build_programs() {
 	rm -rf "$GLES_STAGE"; mkdir -p "$GLES_STAGE/usr/bin"
 	make -C "$W/n72-gles" install N72_CC="$N72_CC" KHDR="$KHDR" DESTDIR="$GLES_STAGE" PREFIX=/usr >/dev/null
 	local gb=bin x; [ "$N72_CC" = clang ] && gb=bin-clang
-	for x in es1tri es1cube es1gears es1pixmap es1blendz es1gbm es1gbm.so; do
+	for x in $GLES_DEMOS; do
 		[ -x "$W/n72-gles/$gb/$x" ] && install -m 0755 "$W/n72-gles/$gb/$x" "$GLES_STAGE/usr/bin/"
 	done
 	say "n72-ui"
@@ -158,7 +165,10 @@ stage_pkg() {	# stage_pkg NAME: fill $STAGE/NAME with the package's files
 		# staged by the programs step on the Mac
 		[ -f "$GLES_STAGE/usr/lib/libn72gles.so.1" ] ||
 			{ echo "no n72-gles in $GLES_STAGE: bash n72-alpine/build.sh programs (on the Mac)"; exit 1; }
-		cp -a "$GLES_STAGE/." "$d/" ;;
+		cp -a "$GLES_STAGE/." "$d/"
+		# the demos go to n72-debug
+		for f in $GLES_DEMOS; do rm -f "$d/usr/bin/$f"; done
+		rmdir "$d/usr/bin" 2>/dev/null || true ;;
 	n72-ui)
 		install -Dm 0755 "$W/n72-ui-build/n72-ui" "$d/usr/bin/n72-ui"
 		mkdir -p "$d/usr/share/n72-ui/apps"
@@ -177,9 +187,21 @@ stage_pkg() {	# stage_pkg NAME: fill $STAGE/NAME with the package's files
 		cp -a "$W/n72-browser-build/out/n72/." "$d/" ;;
 	n72-tools)
 		mkdir -p "$d/usr/bin"
-		install -m 0755 "$TOOLS_OUT"/* "$d/usr/bin/"
+		for f in "$TOOLS_OUT"/*; do	# all but the diagnostics (n72-debug)
+			is_debug_tool "$(basename "$f")" || install -m 0755 "$f" "$d/usr/bin/"
+		done
 		mkdir -p "$d/usr/lib/gstreamer-1.0"
 		install -m 0755 "$OUT/gst-amc/libgstamc.so" "$d/usr/lib/gstreamer-1.0/" ;;
+	n72-debug)
+		# the diagnostics and the GL demos (files/: the rescue telnet's switch)
+		mkdir -p "$d/usr/bin"
+		for f in $DEBUG_TOOLS; do
+			[ -x "$TOOLS_OUT/$f" ] || { echo "no $TOOLS_OUT/$f: bash n72-alpine/build.sh programs (on the Mac)"; exit 1; }
+			install -m 0755 "$TOOLS_OUT/$f" "$d/usr/bin/"
+		done
+		for f in $GLES_DEMOS; do	# (as the programs step: those that were built)
+			[ -f "$GLES_STAGE/usr/bin/$f" ] && cp -a "$GLES_STAGE/usr/bin/$f" "$d/usr/bin/"
+		done ;;
 	n72-firmware)
 		local dump="$W/n72-ramboot/ios-dump" fw="$d/lib/firmware"
 		mkdir -p "$fw/apple" "$fw/brcm"
@@ -199,11 +221,21 @@ stage_pkg() {	# stage_pkg NAME: fill $STAGE/NAME with the package's files
 }
 
 mkpkg() {	# mkpkg NAME DESCRIPTION [extra -I fields...]
-	local n="$1" desc="$2"; shift 2
+	local n="$1" desc="$2" lic; shift 2
+	# what each package holds (the repos' LICENSE and NOTICE files)
+	case $n in
+	n72-browser) lic="GPL-2.0-only" ;;			# NetSurf and its front end
+	n72-firmware) lic="custom" ;;				# Apple's and Broadcom's, local only
+	n72-tools) lic="MIT AND LGPL-2.1-or-later" ;;		# libgstamc.so is the LGPL part
+	n72-gles) lic="MIT AND Apache-2.0" ;;			# Khronos headers
+	n72-ui) lic="MIT AND OFL-1.1 AND Apache-2.0" ;;	# Montserrat, a Material Design icon
+	n72-debug) lic="MIT AND custom" ;;			# n72vlayer carries AppleM2CLCD's filter tables
+	*) lic="MIT" ;;
+	esac
 	stage_pkg "$n"
 	apk mkpkg --sign-key "$KEY" -F "$STAGE/$n" -o "$REPO/$ARCH/$n-$VERSION-r0.apk" \
 		-I "name:$n" -I "version:$VERSION-r0" -I "arch:$ARCH" -I "description:$desc" \
-		-I "license:custom" -I "origin:$n" -I "url:local" "$@"
+		-I "license:$lic" -I "origin:$n" -I "url:local" "$@"
 	echo "$n-$VERSION-r0"
 }
 
@@ -224,13 +256,16 @@ build_packages() {
 		-I "depends:so:libc.musl-armhf.so.1"
 	mkpkg n72-ui "Touch launcher for the iPod touch 2G" \
 		-I "depends:openrc n72-tools n72-yt gst-plugins-bad>=1.28.3-r51"
-	mkpkg n72-tools "iPod touch 2G tools: video player, decoder and display tests, audio, NAND image" \
+	mkpkg n72-tools "iPod touch 2G tools: video player, sound test tone, NAND image, kexec, AMC decoder" \
 		-I "depends:kexec-tools gstreamer libdrm gst-plugins-base gst-plugins-good gst-plugins-bad fdk-aac mpg123-libs"
 	mkpkg n72-browser "Web browser for the iPod touch 2G (NetSurf with a touch front end)" \
 		-I "depends:libcurl libpng libjpeg-turbo libwebp expat freetype font-dejavu ca-certificates-bundle curl"
 	mkpkg n72-firmware "Firmware for the iPod touch 2G (from this device's iOS; local only)"
 	mkpkg n72-base "iPod touch 2G: services (USB networking, Wi-Fi, zram, clock)" \
 		-I "depends:openrc busybox-extras iproute2-minimal wpa_supplicant wpa_supplicant-openrc iw alsa-utils n72-firmware"
+	mkpkg n72-debug "iPod touch 2G bring-up: decoder, display, touch and AMC tests, GL demos, rescue telnet on usb0" \
+		-I "depends:n72-base n72-gles busybox-extras" \
+		-I "replaces:n72-tools n72-gles n72-base"	# its files were theirs: an upgrade must not refuse
 	# apk v3 index (signed), under the name apk looks for in a repository
 	mkdir -p "$T/keys" && cp "$OUT/$KEYNAME" "$T/keys/"
 	(cd "$REPO/$ARCH" && apk mkndx --keys-dir "$T/keys" --sign-key "$KEY" -d "n72 local" \
@@ -246,7 +281,9 @@ WORLD="alpine-base busybox-mdev-openrc busybox-extras iproute2-minimal
 	dropbear dropbear-openrc wpa_supplicant wpa_supplicant-openrc iw
 	chrony chrony-openrc alsa-utils alsa-lib kexec-tools e2fsprogs
 	bluez bluez-openrc dbus dbus-openrc bluez-alsa bluez-alsa-openrc bluez-alsa-utils
-	n72-base n72-gles n72-ui n72-tools n72-firmware n72-browser"
+	n72-base n72-gles n72-ui n72-tools n72-firmware n72-browser
+	n72-debug"
+in_world() { case " $(echo $WORLD) " in *" $1 "*) return 0;; esac; return 1; }
 
 build_root() {
 	linux_only root
@@ -289,16 +326,17 @@ configure_root() {
 	/dev/nandlinux	/	ext4	noatime,commit=15,errors=remount-ro	0 0
 	tmpfs		/tmp	tmpfs	mode=1777,nosuid,nodev,size=16m		0 0
 	EOF
-	# root shells on the screen's console and the dock UART, as before
-	cat > "$R/etc/inittab" <<-'EOF'
-	::sysinit:/sbin/openrc sysinit
-	::sysinit:/sbin/openrc boot
-	::wait:/sbin/openrc default
-	tty1::respawn:/bin/sh
-	ttySAC0::respawn:/bin/sh
-	::ctrlaltdel:/sbin/reboot
-	::shutdown:/sbin/openrc shutdown
-	EOF
+	# root shells on the screen's console and the dock UART, as before, with
+	# n72-debug (the file is not a package's: Alpine's own is replaced here)
+	local shells=
+	in_world n72-debug && shells='tty1::respawn:/bin/sh
+ttySAC0::respawn:/bin/sh
+'
+	{
+		printf '%s\n' '::sysinit:/sbin/openrc sysinit' '::sysinit:/sbin/openrc boot' '::wait:/sbin/openrc default'
+		printf '%s' "$shells"
+		printf '%s\n' '::ctrlaltdel:/sbin/reboot' '::shutdown:/sbin/openrc shutdown'
+	} > "$R/etc/inittab"
 	cat > "$R/etc/motd" <<-'EOF'
 	iPod touch (2nd generation), Alpine Linux. apk add to install software.
 	EOF

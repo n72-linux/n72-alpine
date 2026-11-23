@@ -22,10 +22,11 @@ Output in `alpine-work/`: `repo/armhf/` (packages + APKINDEX),
 
 | Package | Contents |
 | --- | --- |
-| n72-base | OpenRC services: n72-usbnet (usb0 + rescue telnet), n72-wifi (power sequence around wpa_supplicant/udhcpc), n72-zram, n72-clock (USB host's HTTP Date as NTP fallback) |
-| n72-gles | libn72gles as libEGL/libGLESv1_CM/libgbm (provides the so: names), headers, demos |
+| n72-base | OpenRC services: n72-usbnet (usb0; the rescue telnet when n72-debug switches it on), n72-wifi (power sequence around wpa_supplicant/udhcpc), n72-zram, n72-clock (USB host's HTTP Date as NTP fallback) |
+| n72-gles | libn72gles as libEGL/libGLESv1_CM/libgbm (provides the so: names), headers |
 | n72-ui | the launcher and its OpenRC service |
-| n72-tools | n72h264, n72mpvd, n72scale, n72shell, n72touch, n72vlayer, n72tone, n72amc, n72amcdec, n72-img, n72-kexec; `amcdec`, the GStreamer decoder on the AMC audio coprocessor (/usr/lib/gstreamer-1.0/libgstamc.so) |
+| n72-tools | n72-player and n72-video, n72tone (n72-ui's sound test), n72-img, n72-kexec; `amcdec`, the GStreamer decoder on the AMC audio coprocessor (/usr/lib/gstreamer-1.0/libgstamc.so) |
+| n72-debug | bring-up: n72h264, n72mpvd, n72scale, n72shell, n72touch, n72vlayer, n72-vplane, n72amc, n72amcdec/enc/mix, the es1 GL demos; the passwordless root telnet on usb0 (its /etc/conf.d/n72-usbnet) and, while it is in build.sh's WORLD, the root shells on tty1 and ttySAC0 (/etc/inittab). In the image by default: a base image without it drops the name from WORLD |
 | n72-firmware | touch, Wi-Fi, MBX, NAND sequencer and AMC codec firmware (apple/amc-*.bin, `tools/amc-fw-from-kext.py` from iOS's AppleAMC_r2) from this iPod's iOS. Local only, never published |
 
 ## Boot

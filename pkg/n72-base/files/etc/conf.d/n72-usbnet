@@ -1,4 +1,0 @@
-# Address of the iPod on the USB link (the Mac takes 192.168.7.1).
-usbnet_addr=192.168.7.2
-# Root shell without a password on usb0 only: the way in when SSH is broken.
-usbnet_telnet=yes
