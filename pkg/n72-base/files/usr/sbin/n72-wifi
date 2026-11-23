@@ -11,21 +11,19 @@ conf=/etc/wpa_supplicant/wpa_supplicant.conf
 
 tune() {
 	# The card's interrupt delivers every frame, so brcmfmac does not poll:
-	# its watchdog only times the bus's idle sleep, at 250 ms. A kernel whose
+	# its watchdog only times the bus's idle sleep, at 250 ms, and the chip's
+	# clock stays requested for 1 s after the last frame. brcmfmac sets that itself for the N72's BCM4325 at every probe (sdio_idle 1,
+	# sdio_poll 0, sdio_poll_idle_ms 250, sdio_idle_ms 1000), and keeps the
+	# association through suspend to idle and to RAM by default
+	# (suspend_keep_link -1: on for the N72; wowl_mem 1). A kernel whose
 	# SDIO host has no card_irqs yet loses ~3 % of the interrupts and keeps
 	# the poll as a safety net (10 ms while frames flow, 250 ms idle).
 	p=/sys/module/brcmfmac/parameters
 	if [ -w $p/sdio_poll_idle_ms ]; then
-		poll=1; [ -e /sys/bus/platform/devices/$host/card_irqs ] && poll=0
-		echo 1 > $p/sdio_idle; echo $poll > $p/sdio_poll; echo 250 > $p/sdio_poll_idle_ms
-		# as iOS: the chip's clock stays requested for 1 s after the last frame
-		[ -w $p/sdio_idle_ms ] && echo 1000 > $p/sdio_idle_ms
+		[ -e /sys/bus/platform/devices/$host/card_irqs ] || echo 1 > $p/sdio_poll
 	elif [ -w $p/sdio_poll ]; then	# older kernel: no slow poll, keep the fast one
 		echo 0 > $p/sdio_idle; echo 1 > $p/sdio_poll
 	fi
-	# stay associated through suspend to idle and suspend to RAM
-	[ -w $p/suspend_keep_link ] && echo 1 > $p/suspend_keep_link
-	[ -w $p/wowl_mem ] && echo 1 > $p/wowl_mem
 }
 
 join() {
