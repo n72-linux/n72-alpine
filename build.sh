@@ -362,7 +362,7 @@ build_image() {
 	e2fsck -fn "$T/img" > "$T/fsck" 2>&1 || { cat "$T/fsck"; exit 1; }
 	dumpe2fs "$T/img" > "$T/dump" 2>/dev/null
 	debugfs -R "stat <8>" "$T/img" > "$T/journal" 2>/dev/null || true
-	python3 "$W/linux-s5l87xx/freemyipod/mkstream-n72.py" "$T/img" "$T/dump" "$T/journal" | gzip -6 \
+	python3 "$A/image/mkstream-n72.py" "$T/img" "$T/dump" "$T/journal" | gzip -6 \
 		> "$OUT/linux-root-alpine.strm.gz"
 	ls -l "$OUT/linux-root-alpine.strm.gz" "$OUT/rootfs-alpine.tar.gz"
 }
@@ -421,7 +421,7 @@ build_itb() {
 	cp "$K/zImage" "$D/zImage-n72"
 	cp "$K/dts/samsung/s5l8720-n72.dtb" "$D/s5l8720-n72.dtb"
 	cp "$OUT/initramfs-alpine.cpio.gz" "$D/initramfs-n72.cpio.gz"
-	cp "$W/linux-s5l87xx/freemyipod/kernel_fdt_n72.its" "$D/"
+	cp "$A/image/kernel_fdt_n72.its" "$D/"
 	(cd "$D" && "$mk" -f kernel_fdt_n72.its "${ITB:-$OUT/n72-alpine.itb}" >/dev/null)
 	local n; n=$(size_of "${ITB:-$OUT/n72-alpine.itb}")
 	echo "${ITB:-$OUT/n72-alpine.itb}: $n bytes (U-Boot's DFU limit: 16777216)"
