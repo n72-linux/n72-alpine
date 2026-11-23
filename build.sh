@@ -328,6 +328,10 @@ configure_root() {
 	EOF
 	# root shells on the screen's console and the dock UART, as before, with
 	# n72-debug (the file is not a package's: Alpine's own is replaced here)
+	in_world n72-debug || [ -f "$W/n72-authorized_keys" ] || {
+		echo "root: no n72-debug in WORLD and no n72-authorized_keys: the image would have no login at all"
+		exit 1
+	}
 	local shells=
 	in_world n72-debug && shells='tty1::respawn:/bin/sh
 ttySAC0::respawn:/bin/sh
