@@ -2,7 +2,7 @@
 # Alpine Linux for the iPod touch 2G (N72): our programs as apk packages and
 # the root file system for linux.img.
 #
-# Compiling happens on the Mac (since 2026-11-22; toolchain/README.md):
+# Compiling happens on the Mac (toolchain/README.md):
 #   bash n72-alpine/build.sh programs      # the cross gcc; N72_CC=clang for clang
 #   bash n72-alpine/build.sh itb           # with the kernel of toolchain/kernel.sh
 # Packing does not: apk (mkpkg, mkndx, add --root), root ownership, device
@@ -35,7 +35,7 @@ set -eo pipefail
 
 A=$(cd "$(dirname "$0")" && pwd)
 W=$(cd "$A/.." && pwd)
-OUT="$W/alpine-work"
+OUT=${N72_OUT:-$W/alpine-work}	# N72_OUT: a trial build that leaves the images in alpine-work alone
 REPO="$OUT/repo"
 ARCH=armhf
 ALPINE_VER=3.24
@@ -229,7 +229,7 @@ mkpkg() {	# mkpkg NAME DESCRIPTION [extra -I fields...]
 	n72-tools) lic="MIT AND LGPL-2.1-or-later" ;;		# libgstamc.so is the LGPL part
 	n72-gles) lic="MIT AND Apache-2.0" ;;			# Khronos headers
 	n72-ui) lic="MIT AND OFL-1.1 AND Apache-2.0" ;;	# Montserrat, a Material Design icon
-	n72-debug) lic="MIT AND custom" ;;			# n72vlayer carries AppleM2CLCD's filter tables
+	n72-debug) lic="MIT AND custom" ;;			# n72vlayer carries panel filter tables
 	*) lic="MIT" ;;
 	esac
 	stage_pkg "$n"
@@ -248,7 +248,11 @@ build_packages() {
 	fi
 	openssl rsa -in "$KEY" -pubout -out "$OUT/$KEYNAME" 2>/dev/null
 	mkdir -p "$REPO/$ARCH"
-	rm -f "$REPO/$ARCH"/n72-*.apk	# (aports/ builds stay: build-aport.sh)
+	# the packages made here, not the aports' (n72-yt is one: build-aport.sh)
+	local n
+	for n in n72-base n72-gles n72-ui n72-tools n72-firmware n72-browser n72-debug; do
+		rm -f "$REPO/$ARCH/$n"-[0-9]*.apk
+	done
 	say "packages $VERSION"
 	mkpkg n72-gles "OpenGL ES 1.1, EGL and GBM on the N72's PowerVR MBX Lite" \
 		-I "provides:so:libEGL.so.1=1 so:libGLESv1_CM.so.1=1 so:libgbm.so.1=1 so:libn72gles.so.1=1" \
@@ -256,15 +260,15 @@ build_packages() {
 		-I "depends:so:libc.musl-armhf.so.1"
 	mkpkg n72-ui "Touch launcher for the iPod touch 2G" \
 		-I "depends:openrc n72-tools n72-yt gst-plugins-bad>=1.28.3-r51"
-	mkpkg n72-tools "iPod touch 2G tools: video player, sound test tone, NAND image, kexec, AMC decoder" \
-		-I "depends:kexec-tools gstreamer libdrm gst-plugins-base gst-plugins-good gst-plugins-bad fdk-aac mpg123-libs"
+	mkpkg n72-tools "iPod touch 2G tools: video player, sound test tone, NAND image, AMC decoder" \
+		-I "depends:gstreamer libdrm gst-plugins-base gst-plugins-good gst-plugins-bad fdk-aac mpg123-libs"
 	mkpkg n72-browser "Web browser for the iPod touch 2G (NetSurf with a touch front end)" \
 		-I "depends:libcurl libpng libjpeg-turbo libwebp expat freetype font-dejavu ca-certificates-bundle curl"
-	mkpkg n72-firmware "Firmware for the iPod touch 2G (from this device's iOS; local only)"
-	mkpkg n72-base "iPod touch 2G: services (USB networking, Wi-Fi, zram, clock)" \
-		-I "depends:openrc busybox-extras iproute2-minimal wpa_supplicant wpa_supplicant-openrc iw alsa-utils n72-firmware"
-	mkpkg n72-debug "iPod touch 2G bring-up: decoder, display, touch and AMC tests, GL demos, rescue telnet on usb0" \
-		-I "depends:n72-base n72-gles busybox-extras" \
+	mkpkg n72-firmware "Firmware for the iPod touch 2G (from this device; local only)"
+	mkpkg n72-base "iPod touch 2G: services (USB networking, Wi-Fi, zram)" \
+		-I "depends:openrc iproute2-minimal wpa_supplicant wpa_supplicant-openrc iw alsa-utils n72-firmware"
+	mkpkg n72-debug "iPod touch 2G bring-up: decoder, display, touch and AMC tests, GL demos, kexec, USB clock, rescue telnet" \
+		-I "depends:n72-base n72-gles kexec-tools busybox-extras" \
 		-I "replaces:n72-tools n72-gles n72-base"	# its files were theirs: an upgrade must not refuse
 	# apk v3 index (signed), under the name apk looks for in a repository
 	mkdir -p "$T/keys" && cp "$OUT/$KEYNAME" "$T/keys/"
@@ -277,19 +281,22 @@ build_packages() {
 }
 
 # -------------------------------------------------------------------- root
-WORLD="alpine-base busybox-mdev-openrc busybox-extras iproute2-minimal
+WORLD="alpine-base busybox-mdev-openrc iproute2-minimal
 	dropbear dropbear-openrc wpa_supplicant wpa_supplicant-openrc iw
-	chrony chrony-openrc alsa-utils alsa-lib kexec-tools e2fsprogs
+	chrony chrony-openrc alsa-utils alsa-lib e2fsprogs
 	bluez bluez-openrc dbus dbus-openrc bluez-alsa bluez-alsa-openrc bluez-alsa-utils
-	n72-base n72-gles n72-ui n72-tools n72-firmware n72-browser
-	n72-debug"
+	n72-base n72-gles n72-ui n72-tools n72-firmware n72-browser"
+[ "${N72_DEBUG:-0}" = 1 ] && WORLD="$WORLD n72-debug"
 in_world() { case " $(echo $WORLD) " in *" $1 "*) return 0;; esac; return 1; }
 
 build_root() {
 	linux_only root
 	say "root: Alpine $ALPINE_VER $ARCH"
 	# apk runs the packages' scripts in the root: armhf programs need qemu-arm
-	"$TOOLS_OUT/n72-img" --help >/dev/null 2>&1; [ $? -ne 126 ] ||
+	# (its usage message is an error exit, which must not end the script)
+	local rc=0
+	"$TOOLS_OUT/n72-img" --help >/dev/null 2>&1 || rc=$?
+	[ $rc -ne 126 ] ||
 		{ echo "armhf programs do not run: docker run --rm --privileged n72-alpine n72-binfmt"; exit 1; }
 	rm -rf "$ROOT"; mkdir -p "$ROOT/etc/apk/keys"
 	cp /usr/share/apk/keys/$ARCH/*.pub "$ROOT/etc/apk/keys/"
@@ -349,7 +356,8 @@ ttySAC0::respawn:/bin/sh
 	# services
 	rc_add sysinit devfs dmesg mdev
 	rc_add boot bootmisc hostname hwclock sysctl syslog seedrng localmount loopback n72-zram
-	rc_add default n72-usbnet dropbear n72-wifi n72-clock chronyd dbus bluetooth bluealsa n72-audio-route n72-ui local
+	rc_add default n72-usbnet dropbear n72-wifi chronyd dbus bluetooth bluealsa n72-audio-route n72-ui
+	in_world n72-debug && rc_add default n72-clock n72-telnet
 	rc_add shutdown killprocs savecache mount-ro
 	sed -i 's/^#\?clock=.*/clock="UTC"/' "$R/etc/conf.d/hwclock"
 	# the system log in RAM (/tmp), not on the flash; a logread ring (-C)
@@ -426,10 +434,15 @@ build_initramfs() {
 	cp -a "$A/initramfs/." "$I/"
 	mkdir -p "$I/proc" "$I/sys" "$I/dev" "$I/tmp" "$I/run" "$I/root" "$I/mnt" "$I/newroot"
 	install -m 0755 "$TOOLS_OUT/n72-img" "$I/usr/bin/n72-img"
-	install -m 0755 "$A/pkg/n72-tools/files/usr/sbin/n72-kexec" "$I/usr/sbin/n72-kexec"
-	# firmware the kernel loads before the switch (touch, NAND sequencer, MBX, Wi-Fi)
+	install -m 0755 "$A/pkg/n72-debug/files/usr/sbin/n72-kexec" "$I/usr/sbin/n72-kexec"
+	# Firmware needed before switch_root (NAND FTL and touch controller);
+	# MBX, Wi-Fi/BT and AMC codecs load from rootfs after switch_root.
 	stage_pkg n72-firmware
-	cp -a "$STAGE/n72-firmware/lib/firmware" "$I/lib/"
+	mkdir -p "$I/lib/firmware/apple"
+	cp -a "$STAGE/n72-firmware/lib/firmware/s5l8720-fmss" "$I/lib/firmware/"
+	cp -a "$STAGE/n72-firmware/lib/firmware/apple/z2-n72.bin" \
+		"$STAGE/n72-firmware/lib/firmware/apple/z2-n72-cal.bin" \
+		"$I/lib/firmware/apple/"
 	echo "root:x:0:0:root:/root:/bin/sh" > "$I/etc/passwd"
 	echo "root:x:0:" > "$I/etc/group"
 	echo "/bin/sh" > "$I/etc/shells"

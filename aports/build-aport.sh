@@ -6,7 +6,9 @@
 #   docker run --rm --privileged -v ~/n72-linux:/work n72-alpine sh n72-alpine/aports/build-aport.sh bluez-alsa
 set -e
 NAME=${1:?usage: build-aport.sh NAME}
-W=/work; A=$W/n72-alpine; OUT=$W/alpine-work; V=3.24; R=/tmp/r
+# (the aports beside this script; N72_OUT as in build.sh, for a trial build)
+A=$(cd "$(dirname "$0")/.." && pwd)
+W=/work; OUT=${N72_OUT:-$W/alpine-work}; V=3.24; R=/tmp/r
 KEY=$W/n72-apk-key.rsa; KEYNAME=n72-local.rsa
 mkdir -p $R/etc/apk/keys
 cp /usr/share/apk/keys/armhf/*.pub $R/etc/apk/keys/
