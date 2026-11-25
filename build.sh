@@ -435,11 +435,12 @@ build_initramfs() {
 	mkdir -p "$I/proc" "$I/sys" "$I/dev" "$I/tmp" "$I/run" "$I/root" "$I/mnt" "$I/newroot"
 	install -m 0755 "$TOOLS_OUT/n72-img" "$I/usr/bin/n72-img"
 	install -m 0755 "$A/pkg/n72-debug/files/usr/sbin/n72-kexec" "$I/usr/sbin/n72-kexec"
-	# Firmware needed before switch_root (NAND FTL and touch controller);
-	# MBX, Wi-Fi/BT and AMC codecs load from rootfs after switch_root.
+	# Firmware needed before switch_root (NAND FTL, touch controller, and
+	# built-in Wi-Fi/BT drivers); MBX and AMC codecs load from rootfs later.
 	stage_pkg n72-firmware
 	mkdir -p "$I/lib/firmware/apple"
-	cp -a "$STAGE/n72-firmware/lib/firmware/s5l8720-fmss" "$I/lib/firmware/"
+	cp -a "$STAGE/n72-firmware/lib/firmware/s5l8720-fmss" \
+		"$STAGE/n72-firmware/lib/firmware/brcm" "$I/lib/firmware/"
 	cp -a "$STAGE/n72-firmware/lib/firmware/apple/z2-n72.bin" \
 		"$STAGE/n72-firmware/lib/firmware/apple/z2-n72-cal.bin" \
 		"$I/lib/firmware/apple/"

@@ -5,7 +5,6 @@
 description="USB networking (usb0, 192.168.7.2)"
 
 : ${usbnet_addr:=192.168.7.2}
-pidfile=/run/n72-usbnet.pid
 
 depend() {
 	need localmount
@@ -15,18 +14,17 @@ depend() {
 
 start() {
 	ebegin "Starting USB networking"
-	start-stop-daemon --start --background --make-pidfile --pidfile "$pidfile" \
-		--exec /bin/sh -- -c '
-		while ! ip addr replace '"$usbnet_addr"'/24 dev usb0 2>/dev/null || ! ip link set usb0 up 2>/dev/null; do
+	(
+		while ! ip addr replace "$usbnet_addr"/24 dev usb0 2>/dev/null || ! ip link set usb0 up 2>/dev/null; do
 			sleep 1
 		done
-		echo "usb0 up at '"$usbnet_addr"' (host: 192.168.7.1)" > /dev/kmsg'
-	eend $?
+		echo "usb0 up at $usbnet_addr (host: 192.168.7.1)" > /dev/kmsg
+	) </dev/null >/dev/null 2>&1 &
+	eend 0
 }
 
 stop() {
 	ebegin "Stopping USB networking"
-	start-stop-daemon --stop --pidfile "$pidfile" 2>/dev/null || true
 	ip link set usb0 down 2>/dev/null || true
 	eend 0
 }
