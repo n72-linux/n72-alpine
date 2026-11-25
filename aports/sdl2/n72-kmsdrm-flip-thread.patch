@@ -1,0 +1,385 @@
+n72: KMSDRM page flips on a flip thread, so SwapWindow does not wait for vblank.
+
+Upstream SwapWindow waits for the previous flip before eglSwapBuffers, so the
+GPU idles until vblank every frame. A flip thread (SCHED_FIFO 20 when allowed)
+now queues drmModePageFlip, waits for the event and releases the old buffer;
+SwapWindow swaps, locks the front buffer, hands it over and returns (Galaxy on
+Fire's menu ~20 -> ~30 FPS on the iPod touch 2G). DestroySurfaces (so also
+CreateSurfaces and VT switches), DestroyWindow and VideoQuit stop the thread
+first, and GetWindowWMInfo drains pending/in-flight flips before handing out
+drm_fd (for callers such as touchHLE lending KMS master to n72-player).
+SDL_VIDEO_DOUBLE_BUFFER still waits for the flip. Requires a 4-buffer
+thread-safe gbm_surface_release_buffer (libn72gles).
+
+--- a/src/video/kmsdrm/SDL_kmsdrmopengles.c
++++ b/src/video/kmsdrm/SDL_kmsdrmopengles.c
+@@ -30,6 +30,8 @@
+ #include "SDL_kmsdrmopengles.h"
+ #include "SDL_kmsdrmdyn.h"
+ #include <errno.h>
++#include <sched.h>
++#include <signal.h>
+ 
+ #ifndef EGL_PLATFORM_GBM_MESA
+ #define EGL_PLATFORM_GBM_MESA 0x31D7
+@@ -86,11 +88,133 @@
+     return 0;
+ }
+ 
++/* n72: page flips run on a flip thread, so SwapWindow() does not wait for
++   vblank. While the thread runs (flip_running), only it touches windata->bo,
++   windata->waiting_for_flip and the DRM fd's events; pending_bo,
++   pending_fb_id, flip_flags, flip_stop and flip_active are only touched under
++   flip_mx. Everything else that flips, reads DRM events, uses the GBM buffers
++   or sets the CRTC calls KMSDRM_StopFlipThread() first. */
++static void *KMSDRM_FlipThreadMain(void *arg)
++{
++    SDL_WindowData *windata = (SDL_WindowData *)arg;
++    SDL_VideoDevice *_this = windata->flip_this;
++    SDL_DisplayData *dispdata = windata->flip_disp;
++    SDL_VideoData *viddata = ((SDL_VideoData *)_this->driverdata);
++    struct sched_param sp = { .sched_priority = 20 };
++    sigset_t mask;
++
++    /* Process signals belong to the app's threads, not to this one (SDL's
++       own threads block them too). */
++    sigfillset(&mask);
++    pthread_sigmask(SIG_BLOCK, &mask, NULL);
++
++    /* Best effort: without CAP_SYS_NICE or RLIMIT_RTPRIO this fails and the
++       thread keeps the normal policy, which works too. */
++    (void)pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
++
++    pthread_mutex_lock(&windata->flip_mx);
++    for (;;) {
++        struct gbm_bo *next_bo;
++        uint32_t fb_id, flags;
++        int ret;
++
++        while (!windata->pending_bo && !windata->flip_stop) {
++            pthread_cond_wait(&windata->flip_cv, &windata->flip_mx);
++        }
++        /* A buffer still pending here is released by KMSDRM_StopFlipThread(). */
++        if (windata->flip_stop) {
++            break;
++        }
++        next_bo = windata->pending_bo;
++        fb_id = windata->pending_fb_id;
++        flags = windata->flip_flags;
++        windata->pending_bo = NULL;
++        windata->flip_active = SDL_TRUE;
++        pthread_cond_broadcast(&windata->flip_cv);
++        pthread_mutex_unlock(&windata->flip_mx);
++
++        ret = KMSDRM_drmModePageFlip(viddata->drm_fd, dispdata->crtc->crtc_id,
++                                     fb_id, flags, &windata->waiting_for_flip);
++
++        if (ret == 0) {
++            windata->waiting_for_flip = SDL_TRUE;
++
++            /* Wait for confirmation that the next front buffer has been flipped, at which
++               point the previous front buffer can be released */
++            if (!KMSDRM_WaitPageflip(_this, windata)) {
++                SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Wait for previous pageflip failed");
++                windata->waiting_for_flip = SDL_FALSE;
++            }
++
++            /* Release the previous front buffer */
++            if (windata->bo) {
++                KMSDRM_gbm_surface_release_buffer(windata->gs, windata->bo);
++            }
++
++            windata->bo = next_bo;
++        } else {
++            SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Could not queue pageflip: %d", ret);
++            KMSDRM_gbm_surface_release_buffer(windata->gs, next_bo);
++        }
++
++        pthread_mutex_lock(&windata->flip_mx);
++        windata->flip_active = SDL_FALSE;
++        pthread_cond_broadcast(&windata->flip_cv);
++    }
++    pthread_mutex_unlock(&windata->flip_mx);
++
++    return NULL;
++}
++
++/* Stop the flip thread, if it runs. Returns once the flip in flight (if any)
++   has completed (unless KMSDRM_WaitPageflip() failed), so no flip event is
++   outstanding: the event's user data is &windata->waiting_for_flip, and
++   windata is freed in DestroyWindow while the DRM fd may live on. A buffer
++   handed over but never flipped goes back to the GBM surface, so call this
++   before the surface is destroyed. */
++void KMSDRM_StopFlipThread(SDL_WindowData *windata)
++{
++    if (!windata || !windata->flip_running) {
++        return;
++    }
++
++    pthread_mutex_lock(&windata->flip_mx);
++    windata->flip_stop = SDL_TRUE;
++    pthread_cond_broadcast(&windata->flip_cv);
++    pthread_mutex_unlock(&windata->flip_mx);
++    pthread_join(windata->flip_thread, NULL);
++    pthread_cond_destroy(&windata->flip_cv);
++    pthread_mutex_destroy(&windata->flip_mx);
++
++    if (windata->pending_bo) {
++        KMSDRM_gbm_surface_release_buffer(windata->gs, windata->pending_bo);
++        windata->pending_bo = NULL;
++    }
++
++    windata->flip_running = SDL_FALSE;
++    windata->flip_stop = SDL_FALSE;
++    windata->flip_active = SDL_FALSE;
++}
++
++void KMSDRM_DrainFlipThread(SDL_WindowData *windata)
++{
++    if (!windata || !windata->flip_running) {
++        return;
++    }
++
++    pthread_mutex_lock(&windata->flip_mx);
++    while (windata->pending_bo || windata->flip_active) {
++        pthread_cond_wait(&windata->flip_cv, &windata->flip_mx);
++    }
++    pthread_mutex_unlock(&windata->flip_mx);
++}
++
+ int KMSDRM_GLES_SwapWindow(_THIS, SDL_Window *window)
+ {
+     SDL_WindowData *windata = ((SDL_WindowData *)window->driverdata);
+     SDL_DisplayData *dispdata = (SDL_DisplayData *)SDL_GetDisplayForWindow(window)->driverdata;
+     SDL_VideoData *viddata = ((SDL_VideoData *)_this->driverdata);
++    struct gbm_bo *next_bo;
+     KMSDRM_FBInfo *fb_info;
+     int ret = 0;
+ 
+@@ -110,21 +234,10 @@
+         KMSDRM_CreateSurfaces(_this, window);
+     }
+ 
+-    /* Wait for confirmation that the next front buffer has been flipped, at which
+-       point the previous front buffer can be released */
+-    if (!KMSDRM_WaitPageflip(_this, windata)) {
+-        SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Wait for previous pageflip failed");
+-        return 0;
+-    }
++    /* n72: waiting for the previous flip and releasing the previous front
++       buffer moved to KMSDRM_FlipThreadMain(), so the GPU gets this frame
++       without waiting for vblank first. */
+ 
+-    /* Release the previous front buffer */
+-    if (windata->bo) {
+-        KMSDRM_gbm_surface_release_buffer(windata->gs, windata->bo);
+-        windata->bo = NULL;
+-    }
+-
+-    windata->bo = windata->next_bo;
+-
+     /* Mark a buffer to become the next front buffer.
+        This won't happen until pagelip completes. */
+     if (!(_this->egl_data->eglSwapBuffers(_this->egl_data->egl_display,
+@@ -136,20 +249,24 @@
+     /* From the GBM surface, get the next BO to become the next front buffer,
+        and lock it so it can't be allocated as a back buffer (to prevent EGL
+        from drawing into it!) */
+-    windata->next_bo = KMSDRM_gbm_surface_lock_front_buffer(windata->gs);
+-    if (!windata->next_bo) {
++    next_bo = KMSDRM_gbm_surface_lock_front_buffer(windata->gs);
++    if (!next_bo) {
+         SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Could not lock front buffer on GBM surface");
+         return 0;
+     }
+ 
+     /* Get an actual usable fb for the next front buffer. */
+-    fb_info = KMSDRM_FBFromBO(_this, windata->next_bo);
++    fb_info = KMSDRM_FBFromBO(_this, next_bo);
+     if (!fb_info) {
+         SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Could not get a framebuffer");
++        KMSDRM_gbm_surface_release_buffer(windata->gs, next_bo);
+         return 0;
+     }
+ 
+-    if (!windata->bo) {
++    /* n72: the flip thread owns windata->bo (never NULL then), so look at it
++       only when the thread is stopped; that also means the modeset below
++       never runs beside the thread. */
++    if (!windata->flip_running && !windata->bo) {
+         /* On the first swap, immediately present the new front buffer. Before
+            drmModePageFlip can be used the CRTC has to be configured to use
+            the current connector and mode with drmModeSetCrtc */
+@@ -159,11 +276,14 @@
+ 
+         if (ret) {
+             SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Could not set videomode on CRTC.");
++            KMSDRM_gbm_surface_release_buffer(windata->gs, next_bo);
+             return 0;
+         }
++
++        windata->bo = next_bo;
+     } else {
+         /* On subsequent swaps, queue the new front buffer to be flipped during
+-           the next vertical blank
++           the next vertical blank (n72: the flip thread queues it)
+ 
+            Remember: drmModePageFlip() never blocks, it just issues the flip,
+            which will be done during the next vblank, or immediately if
+@@ -172,36 +292,50 @@
+            without having completed the last issued flip, we must pass the
+            DRM_MODE_PAGE_FLIP_ASYNC if we don't block on EGL (egl_swapinterval = 0).
+            That makes it flip immediately, without waiting for the next vblank
+-           to do so, so even if we don't block on EGL, the flip will have completed
+-           when we get here again. */
++           to do so. (n72: the flip thread waits for each flip before it
++           issues the next one, which is what keeps EBUSY away now.) */
+         if (_this->egl_data->egl_swapinterval == 0 && viddata->async_pageflip_support) {
+             flip_flags |= DRM_MODE_PAGE_FLIP_ASYNC;
+         }
+ 
+-        ret = KMSDRM_drmModePageFlip(viddata->drm_fd, dispdata->crtc->crtc_id,
+-                                     fb_info->fb_id, flip_flags, &windata->waiting_for_flip);
++        if (!windata->flip_running) {
++            pthread_mutex_init(&windata->flip_mx, NULL);
++            pthread_cond_init(&windata->flip_cv, NULL);
++            windata->flip_this = _this;
++            windata->flip_disp = dispdata;
++            windata->flip_stop = SDL_FALSE;
++            windata->flip_active = SDL_FALSE;
++            windata->pending_bo = NULL;
++            if (pthread_create(&windata->flip_thread, NULL, KMSDRM_FlipThreadMain, windata) != 0) {
++                pthread_cond_destroy(&windata->flip_cv);
++                pthread_mutex_destroy(&windata->flip_mx);
++                SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Could not create KMSDRM flip thread");
++                KMSDRM_gbm_surface_release_buffer(windata->gs, next_bo);
++                return 0;
++            }
++            windata->flip_running = SDL_TRUE;
++        }
+ 
+-        if (ret == 0) {
+-            windata->waiting_for_flip = SDL_TRUE;
+-        } else {
+-            SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Could not queue pageflip: %d", ret);
++        /* n72: hand the buffer to the flip thread, once it has taken the
++           previous one (at most one flip in flight and one waiting). */
++        pthread_mutex_lock(&windata->flip_mx);
++        while (windata->pending_bo) {
++            pthread_cond_wait(&windata->flip_cv, &windata->flip_mx);
+         }
++        windata->pending_bo = next_bo;
++        windata->pending_fb_id = fb_info->fb_id;
++        windata->flip_flags = flip_flags;
++        pthread_cond_broadcast(&windata->flip_cv);
+ 
+         /* Wait immediately for vsync (as if we only had two buffers).
+-           Even if we are already doing a WaitPageflip at the beginning of this
+-           function, this is NOT redundant because here we wait immediately
+-           after submitting the image to the screen, reducing lag, and if
+-           we have waited here, there won't be a pending pageflip so the
+-           WaitPageflip at the beginning of this function will be a no-op.
+-           Just leave it here and don't worry.
+            Run your SDL2 program with "SDL_VIDEO_DOUBLE_BUFFER=1 <program_name>"
+            to enable this. */
+         if (windata->double_buffer) {
+-            if (!KMSDRM_WaitPageflip(_this, windata)) {
+-                SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Immediate wait for previous pageflip failed");
+-                return 0;
++            while (windata->pending_bo || windata->flip_active) {
++                pthread_cond_wait(&windata->flip_cv, &windata->flip_mx);
+             }
+         }
++        pthread_mutex_unlock(&windata->flip_mx);
+     }
+ 
+     return 1;
+--- a/src/video/kmsdrm/SDL_kmsdrmvideo.c
++++ b/src/video/kmsdrm/SDL_kmsdrmvideo.c
+@@ -1090,7 +1090,8 @@
+     /**********************************************/
+     /* Wait for last issued pageflip to complete. */
+     /**********************************************/
+-    /*KMSDRM_WaitPageflip(_this, windata);*/
++    /* n72: and stop the flip thread, before the CRTC and the buffers change. */
++    KMSDRM_StopFlipThread(windata);
+ 
+     /***********************************************************************/
+     /* Restore the original CRTC configuration: configue the crtc with the */
+@@ -1330,7 +1331,14 @@
+ void KMSDRM_VideoQuit(_THIS)
+ {
+     SDL_VideoData *viddata = ((SDL_VideoData *)_this->driverdata);
++    int i;
+ 
++    /* n72: the flip threads use the CRTCs and the DRM fd freed below.
++       (SDL_VideoQuit() destroys the windows first, so normally none runs.) */
++    for (i = 0; i < viddata->num_windows; i++) {
++        KMSDRM_StopFlipThread((SDL_WindowData *)viddata->windows[i]->driverdata);
++    }
++
+     KMSDRM_DeinitDisplays(_this);
+ 
+ #ifdef SDL_INPUT_LINUXEV
+@@ -1418,6 +1426,9 @@
+         return;
+     }
+ 
++    /* n72: before the CRTC changes and windata is freed. */
++    KMSDRM_StopFlipThread(windata);
++
+     /* restore vrr state */
+     KMSDRM_CrtcSetVrr(windata->viddata->drm_fd, dispdata->crtc->crtc_id, dispdata->saved_vrr);
+ 
+@@ -1726,6 +1737,12 @@
+          SDL_SetError("Version must be 2.0.15 or newer");
+          return SDL_FALSE;
+      }
++
++    /* n72: drain any pending/in-flight flip before handing out drm_fd (e.g.
++       touchHLE drops KMS master to lend the display to n72-player). */
++    if (window && window->driverdata) {
++        KMSDRM_DrainFlipThread((SDL_WindowData *)window->driverdata);
++    }
+ 
+     info->subsystem = SDL_SYSWM_KMSDRM;
+     info->info.kmsdrm.dev_index = viddata->devindex;
+--- a/src/video/kmsdrm/SDL_kmsdrmvideo.h
++++ b/src/video/kmsdrm/SDL_kmsdrmvideo.h
+@@ -27,6 +27,7 @@
+ #include "../SDL_sysvideo.h"
+ 
+ #include <fcntl.h>
++#include <pthread.h>
+ #include <unistd.h>
+ #include <xf86drm.h>
+ #include <xf86drmMode.h>
+@@ -137,6 +138,19 @@
+ 
+     EGLSurface egl_surface;
+     SDL_bool egl_surface_dirty;
++
++    /* n72: page flip thread, see SDL_kmsdrmopengles.c */
++    pthread_t flip_thread;
++    pthread_mutex_t flip_mx;
++    pthread_cond_t flip_cv;
++    struct gbm_bo *pending_bo; /* locked front buffer waiting for the thread */
++    uint32_t pending_fb_id;
++    uint32_t flip_flags;
++    SDL_bool flip_running;
++    SDL_bool flip_stop;
++    SDL_bool flip_active; /* the thread is flipping a buffer */
++    SDL_VideoDevice *flip_this;
++    SDL_DisplayData *flip_disp;
+ } SDL_WindowData;
+ 
+ typedef struct KMSDRM_FBInfo
+@@ -150,6 +164,8 @@
+ KMSDRM_FBInfo *KMSDRM_FBFromBO(_THIS, struct gbm_bo *bo);
+ KMSDRM_FBInfo *KMSDRM_FBFromBO2(_THIS, struct gbm_bo *bo, int w, int h);
+ SDL_bool KMSDRM_WaitPageflip(_THIS, SDL_WindowData *windata);
++void KMSDRM_StopFlipThread(SDL_WindowData *windata);
++void KMSDRM_DrainFlipThread(SDL_WindowData *windata);
+ 
+ /****************************************************************************/
+ /* SDL_VideoDevice functions declaration                                    */
