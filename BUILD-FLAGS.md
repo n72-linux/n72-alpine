@@ -70,7 +70,7 @@ compute-heavy cores (`gpsp`, `snes9x2002`) measured equal or faster than
 | n72-browser, n72-string, n72-tools, n72-player | -O2 (gcc) | norm |
 | musl (aport) | -O2 | norm; memset/memcpy are assembly |
 | touchHLE | -O2 + `lto="fat"`, `cgu=1` (rustc 1.99 + clang 23) | exception, measured: -36.2% binary size (`8.56 -> 5.45 MB`), ~10% GoF main-thread CPU; OpenAL Soft follows `-flto` |
-| linux-s5l87xx | -Os + SSP (`CONFIG_CC_OPTIMIZE_FOR_SIZE=y`) | norm: keeps +2.0 MiB RAM (`MemTotal 115.7 vs 113.6 MB`); -O2 speeds kernel IPC 25-36% but <1.5% userspace impact |
+| linux | -Os + SSP (`CONFIG_CC_OPTIMIZE_FOR_SIZE=y`) | norm: keeps +2.0 MiB RAM (`MemTotal 115.7 vs 113.6 MB`); -O2 speeds kernel IPC 25-36% but <1.5% userspace impact |
 | bluez-alsa (aport) | Alpine's CFLAGS + -flto=auto | **off the norm**, inherited from Alpine's APKBUILD; under 1 % of CPU, so it stays until it is rebuilt for another reason |
 | stock Alpine packages (GStreamer, GLib, alsa-lib, ...) | Alpine's own | outside the rule unless they rank hot; rebuilding them is an aport like the others |
 

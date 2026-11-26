@@ -13,10 +13,11 @@ abuild: the `n72-alpine/docker` image, which holds no compiler any more.
     sh n72-alpine/build.sh                                  # compile, on the Mac
     docker build -t n72-alpine n72-alpine/docker
     docker run --rm --privileged n72-alpine n72-binfmt     # once per Docker VM boot
-    docker run --rm -v ~/n72-linux:/work n72-alpine bash n72-alpine/build.sh packages root image initramfs
+    docker run --rm -v "$PWD":/work n72-alpine bash n72-alpine/build.sh packages root image initramfs
 
-Output in `alpine-work/`: `repo/armhf/` (packages + APKINDEX),
-`linux-root-alpine.strm.gz` (for `n72-img install`), `rootfs-alpine.tar.gz`.
+Output in `build/alpine/`: `repo/armhf/` (packages + APKINDEX),
+`linux-root-alpine-base.strm.gz` (for `n72-img install`), `rootfs-alpine-base.tar.gz`.
+For full stack installation and documentation, see [n72-linux](https://github.com/n72-linux/n72-linux).
 
 ## Packages
 
@@ -27,7 +28,7 @@ Output in `alpine-work/`: `repo/armhf/` (packages + APKINDEX),
 | n72-ui | the launcher and its OpenRC service |
 | n72-tools | n72-player and n72-video, n72tone (n72-ui's sound test), n72-img; `amcdec`, the GStreamer decoder on the AMC audio coprocessor (/usr/lib/gstreamer-1.0/libgstamc.so) |
 | n72-debug | opt-in (`N72_DEBUG=1`): n72h264, n72mpvd, n72scale, n72shell, n72touch, n72vlayer, n72-vplane, n72amc, n72amcdec/enc/mix, the es1 GL demos, n72-kexec, n72-clock, n72-telnet (passwordless root telnet on usb0), and root shells on tty1 and ttySAC0 (/etc/inittab). Omitted from default WORLD (set `N72_DEBUG=1` or add `n72-debug` manually if needed; base images require `n72-authorized_keys` for SSH login) |
-| n72-firmware | touch, Wi-Fi, MBX, NAND sequencer and AMC codec firmware (apple/amc-*.bin, extracted via `tools/amc-fw-from-kext.py`) from this device. Local only, never published |
+| n72-firmware | touch, Wi-Fi, MBX, NAND sequencer and AMC codec firmware (apple/amc-*.bin, extracted via `tools/amc-fw-from-kext.py` or `n72-install extract`). Local only, never published |
 
 ## Boot
 

@@ -18,7 +18,7 @@ N72_W=$(cd "$N72_TCDIR/../.." && pwd)
 unset _n72_self
 N72_GCC_VER=${N72_GCC_VER:-16.2.0}
 N72_TC=${N72_TC:-$N72_W/toolchain/gcc-$N72_GCC_VER}
-N72_SYSROOT=${N72_SYSROOT:-$N72_W/alpine-work/sysroot-armhf}
+N72_SYSROOT=${N72_SYSROOT:-$N72_W/build/alpine/sysroot-armhf}
 N72_BREW=${HOMEBREW_PREFIX:-/opt/homebrew}
 CROSS=armv6-alpine-linux-musleabihf-
 case ":$PATH:" in

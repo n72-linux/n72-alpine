@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: MIT
 # build-aport.sh NAME: build n72-alpine/aports/NAME for armhf in an Alpine
 # armhf root (natively, under qemu-arm; run n72-binfmt first), signed with
-# our key, into alpine-work/repo/armhf. Run in the n72-alpine container:
-#   docker run --rm --privileged -v ~/n72-linux:/work n72-alpine sh n72-alpine/aports/build-aport.sh bluez-alsa
+# our key, into build/alpine/repo/armhf. Run in the n72-alpine container:
+#   docker run --rm --privileged -v "$PWD":/work n72-alpine sh n72-alpine/aports/build-aport.sh bluez-alsa
 set -e
 NAME=${1:?usage: build-aport.sh NAME}
 # (the aports beside this script; N72_OUT as in build.sh, for a trial build)
 A=$(cd "$(dirname "$0")/.." && pwd)
-W=/work; OUT=${N72_OUT:-$W/alpine-work}; V=3.24; R=/tmp/r
-KEY=$W/n72-apk-key.rsa; KEYNAME=n72-local.rsa
+W=/work; OUT=${N72_OUT:-$W/build/alpine}; V=3.24; R=/tmp/r
+KEY=${N72_APK_KEY:-$W/local/n72-apk-key.rsa}; KEYNAME=n72-linux.rsa
 mkdir -p $R/etc/apk/keys
 cp /usr/share/apk/keys/armhf/*.pub $R/etc/apk/keys/
 printf '%s\n' https://dl-cdn.alpinelinux.org/alpine/v$V/main https://dl-cdn.alpinelinux.org/alpine/v$V/community > $R/etc/apk/repositories

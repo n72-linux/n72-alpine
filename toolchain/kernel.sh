@@ -8,10 +8,8 @@
 #   sh n72-alpine/toolchain/kernel.sh headers         # uapi headers into $KOUT/usr/include
 #   sh n72-alpine/toolchain/kernel.sh olddefconfig | menuconfig | <any make target>
 #
-#   KSRC  the source tree            (default linux-s5l87xx)
-#   KOUT  the output tree            (default linux-build-mac; the first run
-#         takes .config and the build number from linux-build-alpine, the
-#         last tree the container built: #70)
+#   KSRC  the source tree            (default linux)
+#   KOUT  the output tree            (default build/linux)
 #
 # macOS has no <elf.h>, <byteswap.h> or <endian.h> for the kernel's host
 # programs (modpost, sorttable, ...): $KOUT/host-include gets musl's elf.h
@@ -19,9 +17,9 @@
 # openssl@3, gnu-sed (for `headers`), arm-none-eabi-gcc, arm-none-eabi-binutils.
 set -e
 W=$(cd "$(dirname "$0")/../.." && pwd)
-KSRC=${KSRC:-$W/linux-s5l87xx}
-KOUT=${KOUT:-$W/linux-build-mac}
-SYSROOT=${N72_SYSROOT:-$W/alpine-work/sysroot-armhf}
+KSRC=${KSRC:-$W/linux}
+KOUT=${KOUT:-$W/build/linux}
+SYSROOT=${N72_SYSROOT:-$W/build/alpine/sysroot-armhf}
 BREW=${HOMEBREW_PREFIX:-/opt/homebrew}
 J=${J:-$(sysctl -n hw.ncpu)}
 export PATH="$BREW/opt/bison/bin:$BREW/opt/flex/bin:$BREW/bin:$PATH"
@@ -74,9 +72,16 @@ EOF
 EOF
 
 if [ ! -f "$KOUT/.config" ]; then
-	[ -f "$W/linux-build-alpine/.config" ] || { echo "no $KOUT/.config and no linux-build-alpine/.config to start from"; exit 1; }
-	cp "$W/linux-build-alpine/.config" "$KOUT/.config"
-	cp "$W/linux-build-alpine/.version" "$KOUT/.version" 2>/dev/null || true
+	if [ -f "$W/build/linux-alpine/.config" ]; then
+		cp "$W/build/linux-alpine/.config" "$KOUT/.config"
+		cp "$W/build/linux-alpine/.version" "$KOUT/.version" 2>/dev/null || true
+	else
+		gmake -C "$KSRC" O="$KOUT" ARCH=arm CROSS_COMPILE=arm-none-eabi- \
+			HOSTCC="$HOSTCC" HOSTCXX="$HOSTCXX" \
+			HOSTCFLAGS="-I$H -I$BREW/opt/openssl@3/include" \
+			HOSTLDFLAGS="-L$BREW/opt/openssl@3/lib" \
+			apple_n72_defconfig >/dev/null
+	fi
 fi
 
 # file2alias.c has its own uuid_t and macOS's <unistd.h> brings another:
@@ -104,8 +109,12 @@ case "${1:-build}" in
 build)
 	kmake olddefconfig >/dev/null
 	kmake -s zImage dtbs
-	echo "built #$(cat "$KOUT/.version") with $(arm-none-eabi-gcc --version | head -1)"
+	echo "built #$(cat "$KOUT/.version" 2>/dev/null || echo 1) with $(arm-none-eabi-gcc --version | head -1)"
 	ls -l "$KOUT/arch/arm/boot/zImage" "$KOUT/arch/arm/boot/dts/samsung/s5l8720-n72.dtb"
+	;;
+headers)
+	kmake -s INSTALL_HDR_PATH="$KOUT/usr" headers_install
+	echo "headers installed in $KOUT/usr/include"
 	;;
 *)
 	kmake "$@"

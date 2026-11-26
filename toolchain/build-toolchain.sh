@@ -3,7 +3,7 @@
 # The N72 cross toolchain on the Mac, without a container: GNU binutils and
 # GCC (C, C++, LTO) for armv6-alpine-linux-musleabihf, built from the GNU
 # release tarballs against the exported Alpine armhf sysroot
-# (alpine-work/sysroot-armhf: musl, kernel headers, the -dev packages).
+# (build/alpine/sysroot-armhf: musl, kernel headers, the -dev packages).
 #
 #   sh n72-alpine/toolchain/build-toolchain.sh        # ~25 min, ~5 GB while building
 #
@@ -33,7 +33,7 @@ GNU=${GNU:-https://ftpmirror.gnu.org/gnu}
 
 W=$(cd "$(dirname "$0")/../.." && pwd)
 TARGET=armv6-alpine-linux-musleabihf
-SYSROOT_SRC=${N72_SYSROOT:-$W/alpine-work/sysroot-armhf}
+SYSROOT_SRC=${N72_SYSROOT:-$W/build/alpine/sysroot-armhf}
 PREFIX=${N72_TC:-$W/toolchain/gcc-$GCC_VER}
 WORK=${N72_TC_WORK:-$W/toolchain/build}
 BREW=${HOMEBREW_PREFIX:-/opt/homebrew}

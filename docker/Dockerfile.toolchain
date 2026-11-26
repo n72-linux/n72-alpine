@@ -1,0 +1,9 @@
+# Cross-compile environment for n72-linux kernel, U-Boot, and armhf userspace CI builds
+FROM alpine:3.24
+RUN apk add --no-cache \
+    bash coreutils findutils grep sed gawk file patch make git python3 \
+    build-base gcc-arm-none-eabi newlib-arm-none-eabi \
+    bison flex openssl-dev bc perl dtc u-boot-tools \
+    pkgconfig meson cmake ninja \
+    clang lld llvm curl
+WORKDIR /work

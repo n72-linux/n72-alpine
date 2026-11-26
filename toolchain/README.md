@@ -12,7 +12,7 @@ compiles anything any more.
 
 | for | compiler | where it comes from |
 |---|---|---|
-| userland (Alpine armhf: ARMv6KZ, VFPv2, hard float, musl) | `armv6-alpine-linux-musleabihf-gcc`, `-g++`: GCC 16.2.0, GNU binutils 2.47 | `build-toolchain.sh` builds them from the GNU tarballs into `~/n72-linux/toolchain/gcc-16.2.0` |
+| userland (Alpine armhf: ARMv6KZ, VFPv2, hard float, musl) | `armv6-alpine-linux-musleabihf-gcc`, `-g++`: GCC 16.2.0, GNU binutils 2.47 | `build-toolchain.sh` builds them from the GNU tarballs into `"$PWD"/toolchain/gcc-16.2.0` |
 | kernel, U-Boot | `arm-none-eabi-gcc` 16.2.0, binutils 2.47 | Homebrew (`arm-none-eabi-gcc`, `arm-none-eabi-binutils`) |
 | programs that run on the Mac (kernel and U-Boot host tools, generators) | `gcc-16` 16.2.0 | Homebrew (`gcc`); the system `cc` when it is missing |
 | what GCC cannot build, and the clang-profiled builds | `armv6-alpine-linux-musleabihf-clang`, `-clang++`: Homebrew clang (LLVM 23) + lld | `bin/` here, a wrapper around `/opt/homebrew/opt/llvm` |
@@ -23,7 +23,7 @@ libstdc++ without symbol versions), so it needs no `-mcpu` flags and its
 objects link with Alpine's libraries. Two defaults differ from the clang
 wrapper's and show in what it builds: `-fstack-protector-strong` (clang:
 none; BUILD-FLAGS.md) and C23 (`-std=gnu23`; clang: gnu17). Its sysroot is
-`alpine-work/sysroot-armhf` (through a link in the prefix).
+`build/alpine/sysroot-armhf` (through a link in the prefix).
 
 `N72_CC=gcc|clang` chooses the compiler in n72-gles' Makefile, n72-ui's
 `build.sh`, `n72-alpine/build.sh`, `n72-retro/build.sh`,
@@ -47,10 +47,10 @@ Nothing has to be installed on the iPod for a gcc 16 build to run.
 
 | what | command | compiler |
 |---|---|---|
-| kernel | `sh n72-alpine/toolchain/kernel.sh` -> `linux-build-mac/` | arm-none-eabi-gcc; host tools gcc-16 |
+| kernel | `sh n72-alpine/toolchain/kernel.sh` -> `build/linux/` | arm-none-eabi-gcc; host tools gcc-16 |
 | kernel uapi headers | `sh n72-alpine/toolchain/kernel.sh headers` | |
 | U-Boot | `sh n72-alpine/toolchain/uboot.sh O=build-n72 ...` | arm-none-eabi-gcc; host tools gcc-16 |
-| FIT image | `bash n72-alpine/build.sh itb` (kernel of `linux-build-mac`, the existing initramfs) | |
+| FIT image | `bash n72-alpine/build.sh itb` (kernel of `build/linux`, the existing initramfs) | |
 | n72-gles | `make -C n72-gles` | gcc |
 | n72-ui | `sh n72-ui/build.sh` | gcc |
 | device tools, n72-player, gst-amc | `bash n72-alpine/build.sh programs` | gcc |
@@ -95,14 +95,14 @@ Nothing has to be installed on the iPod for a gcc 16 build to run.
 - `build-toolchain.sh`  binutils + gcc for armv6-alpine-linux-musleabihf (about 5 GB while building; `toolchain/build` can be deleted afterwards)
 - `env.sh`              the environment
 - `kernel.sh`, `uboot.sh`  kernel and U-Boot with arm-none-eabi-gcc
-- `sysroot-add.py`      Alpine armhf packages into the sysroot from `alpine-work/apk-cache`, without apk (`--fetch`: from the mirror)
+- `sysroot-add.py`      Alpine armhf packages into the sysroot from `build/alpine/apk-cache`, without apk (`--fetch`: from the mirror)
 - `roottar.py`          a root-owned tar.gz of payload directories only, for kits made on the Mac
 - `bin/`                the clang wrapper, `nproc`
 - `cross-bin/uname`     uname as the iPod answers it, for cross builds whose build systems ask uname (RetroArch, the cores)
 
 ## The sysroot is shared and bigger than the container's was
 
-`alpine-work/sysroot-armhf` now also holds the GStreamer `-dev` packages
+`build/alpine/sysroot-armhf` now also holds the GStreamer `-dev` packages
 and what they depend on (`sysroot-add.py`; the container unpacked those
 into a `/sysroot` that was thrown away after each run). A build system that
 looks for optional libraries finds more than it used to, and would link
@@ -128,15 +128,15 @@ it) were kept beside them:
 
 | output (gcc 16.2, untested) | the earlier build |
 |---|---|
-| `n72-ui-build/` | `n72-ui-build.clang23/` (Mac clang 23, installed 53ce387) |
+| `build/n72-ui/` | `build/n72-ui.clang23/` (Mac clang 23, installed 53ce387) |
 | `n72-gles/build/`, `bin/` | `n72-gles/build.clang23/` |
-| `n72-retro-build/out/`, `debug/`, `n72-retro-kit.tar.gz` | `out.container-2026-11/`, `debug.container-2026-11/`, `n72-retro-kit.container-2026-11.tar.gz` |
-| `n72-browser-build/out/`, `debug/` | `out.container-2026-11/`, `debug.container-2026-11/` |
-| `alpine-work/tools/`, `gst-amc/`, `gles-stage/` | not kept: the last packages in `alpine-work/repo/armhf` (n72-tools, n72-gles) have them |
+| `build/n72-retro/out/`, `debug/`, `n72-retro-kit.tar.gz` | `out.container-2026-11/`, `debug.container-2026-11/`, `n72-retro-kit.container-2026-11.tar.gz` |
+| `build/n72-browser/out/`, `debug/` | `out.container-2026-11/`, `debug.container-2026-11/` |
+| `build/alpine/tools/`, `gst-amc/`, `gles-stage/` | not kept: the last packages in `build/alpine/repo/armhf` (n72-tools, n72-gles) have them |
 | `touchHLE/target/n72-gcc/` | `touchHLE/target/arm-unknown-linux-musleabihf/` is untouched (clang, c1c8834) |
-| `linux-build-mac/` (#72, same source as #70) | `linux-build-alpine/` (#70, the default kernel); `alpine-work/n72-alpine.itb` is untouched, the Mac-built test image is `toolchain/n72-mac-test.itb` |
+| `build/linux/` (#72, same source as #70) | `build/linux-alpine/` (#70, the default kernel); `build/alpine/n72-alpine.itb` is untouched, the Mac-built test image is `toolchain/n72-mac-test.itb` |
 
-`N72_CC=clang` builds go to their own directories (`n72-ui-build-clang/`,
+`N72_CC=clang` builds go to their own directories (`build/n72-ui-clang/`,
 `n72-gles/build-clang/`). Checked against the installed n72-ui: 311 of its
 313 objects come out byte for byte the same; the two that differ (main.o,
 mbx_gpu.o) include sources that changed after that build.

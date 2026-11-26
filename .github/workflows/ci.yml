@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-images-and-base:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: n72-alpine
+      - uses: actions/checkout@v4
+        with:
+          repository: n72-linux/linux
+          ref: n72
+          path: linux
+      - uses: actions/checkout@v4
+        with:
+          repository: n72-linux/u-boot
+          ref: n72
+          path: u-boot
+
+      - name: Verify shell syntax & build containers
+        run: |
+          bash -n n72-alpine/build.sh
+          sh -n n72-alpine/aports/build-aport.sh
+          docker build -t n72-alpine n72-alpine/docker
+          docker build -t n72-toolchain -f n72-alpine/docker/Dockerfile.toolchain n72-alpine/docker
+
+      - name: Build firmware-free n72-base APK & initramfs-base
+        run: |
+          docker run --rm --privileged n72-alpine n72-binfmt
+          docker run --rm -v "$PWD:/work" -e N72_FIRMWARE_MODE=none n72-alpine bash -c '
+            bash n72-alpine/build.sh package n72-base &&
+            bash n72-alpine/build.sh initramfs &&
+            if gzip -dc /work/build/alpine/initramfs-base.cpio.gz | cpio -t 2>/dev/null | grep -qE "^lib/firmware|dropbear_ed25519_host_key|authorized_keys"; then
+              echo "Forbidden files detected inside initramfs-base.cpio.gz"
+              exit 1
+            fi
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: n72-alpine-base
+          path: |
+            build/alpine/initramfs-base.cpio.gz
+            build/alpine/repo/armhf/n72-base-*.apk

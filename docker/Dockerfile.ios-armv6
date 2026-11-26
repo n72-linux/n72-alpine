@@ -1,0 +1,17 @@
+# armv6 iOS 4.x toolchain: clang + cctools-port (ld64 with armv6) + ldid
+FROM debian:bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    clang llvm lld make git ca-certificates autoconf automake libtool \
+    pkg-config libssl-dev libplist-dev libxml2-dev uuid-dev python3 libblocksruntime-dev cmake ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+RUN git clone --depth 1 https://github.com/tpoechtrager/apple-libdispatch.git && cd apple-libdispatch \
+    && cmake -G Ninja -B build -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_INSTALL_PREFIX=/usr/local \
+    && ninja -C build && ninja -C build install && ldconfig
+RUN git clone --depth 1 https://github.com/tpoechtrager/cctools-port.git
+RUN git clone --depth 1 https://github.com/tpoechtrager/apple-libtapi.git && cd apple-libtapi \
+    && INSTALLPREFIX=/usr/local ./build.sh && ./install.sh && ldconfig
+RUN cd cctools-port/cctools && ./configure --prefix=/opt/ios-tc --target=arm-apple-darwin11 --with-libtapi=/usr/local CC=clang CXX=clang++ \
+    && make -j8 && make install
+RUN git clone --depth 1 https://github.com/ProcursusTeam/ldid.git && cd ldid && make CXX=clang++ && install -m755 ldid /opt/ios-tc/bin/ldid
+ENV PATH=/opt/ios-tc/bin:$PATH

@@ -11,39 +11,38 @@
 # compilers), on what the Mac built, in one run, so ownership never passes
 # through the Mac's file system:
 #   docker run --rm --privileged n72-alpine n72-binfmt      # once per Docker VM boot
-#   docker run --rm -v ~/n72-linux:/work n72-alpine bash n72-alpine/build.sh packages root image initramfs
+#   docker run --rm -v "$PWD":/work n72-alpine bash n72-alpine/build.sh packages root image initramfs
 #
 # STEPS (default on the Mac: programs itb; in the container: packages root
 # image initramfs):
-#   programs  n72-gles, n72-ui and the device tools for armhf (musl, hard float)
-#   packages  n72-base n72-gles n72-ui n72-tools n72-firmware n72-browser n72-debug
-#             -> alpine-work/repo/armhf
-#   root      Alpine + our packages + this iPod's settings (in the container)
-#   image     ext4 of IMG_MIB (the size of linux.img on iOS), its install stream
-#             -> alpine-work/linux-root-alpine.strm.gz, and the tree as
-#             alpine-work/rootfs-alpine.tar.gz
-#   initramfs the RAM root: finds linux.img and switch_roots to it, or stays
-#             as a rescue system (USB telnet + SSH) -> alpine-work/initramfs-alpine.cpio.gz
-#   itb       U-Boot FIT image: the Alpine-built kernel (linux-build-alpine),
-#             the N72 device tree and the initramfs -> alpine-work/n72-alpine.itb
+#   programs         n72-gles, n72-ui and the device tools for armhf (musl, hard float)
+#   packages         n72-base n72-gles n72-ui n72-tools n72-browser n72-debug (+ n72-firmware if local)
+#                    -> build/alpine/repo/armhf
+#   package NAME     build/refresh a single .apk + APKINDEX.tar.gz (e.g. package n72-base)
+#   root             Alpine + our packages (in the container)
+#   image            ext4 of IMG_MIB -> build/alpine/linux-root-alpine[-base].strm.gz
+#   initramfs        RAM root / rescue -> build/alpine/initramfs[-base|-alpine].cpio.gz
+#   itb              U-Boot FIT image -> build/alpine/n72-alpine.itb
 #
-# Private inputs, beside the source trees and never in git: n72-apk-key.rsa
-# (made on first use), n72-dropbear-host-key, n72-authorized_keys,
-# n72-wpa_supplicant.conf, n72-firmware/, n72-ramboot/ios-dump/ (Apple's
-# blobs: the n72-firmware package is for this iPod only, never published).
+# Modes & private inputs:
+#   N72_FIRMWARE_MODE=none (default): firmware-free public artifacts (-base, no blobs/keys)
+#   N72_FIRMWARE_MODE=local: includes private blobs/keys from local/ (never publish)
 set -eo pipefail
 
 A=$(cd "$(dirname "$0")" && pwd)
 W=$(cd "$A/.." && pwd)
-OUT=${N72_OUT:-$W/alpine-work}	# N72_OUT: a trial build that leaves the images in alpine-work alone
+OUT=${N72_OUT:-$W/build/alpine}	# N72_OUT: a trial build that leaves the default outputs alone
+LOCAL=${N72_LOCAL:-$W/local}
 REPO="$OUT/repo"
 ARCH=armhf
 ALPINE_VER=3.24
+N72_FIRMWARE_MODE=${N72_FIRMWARE_MODE:-none}
+N72_PKG_REPO=${N72_PKG_REPO:-https://n72-linux.github.io/packages/v$ALPINE_VER}
 CROSS=armv6-alpine-linux-musleabihf-
 IMG_MIB=${IMG_MIB:-2048}
 N72_TZ=${N72_TZ:-UTC0}
-KEY="$W/n72-apk-key.rsa"
-KEYNAME=n72-local.rsa.pub
+KEY=${N72_APK_KEY:-$LOCAL/n72-apk-key.rsa}
+KEYNAME=n72-linux.rsa.pub
 if [ "$(uname -s)" = Darwin ]; then
 	MAC=1
 	command -v "${CROSS}gcc" >/dev/null || . "$A/toolchain/env.sh"
@@ -60,12 +59,11 @@ else
 fi
 N72_CC=${N72_CC:-gcc}
 CC=${CROSS}$N72_CC
-# kernel uapi headers and the kernel itself: the Mac's build (toolchain/kernel.sh)
-# when there is one, else the last container build
-KBUILD=${KBUILD:-$W/linux-build-mac}
-[ -f "$KBUILD/arch/arm/boot/zImage" ] || KBUILD="$W/linux-build-alpine"
+# kernel uapi headers and the kernel itself: build/linux first, else build/linux-alpine
+KBUILD=${KBUILD:-$W/build/linux}
+[ -f "$KBUILD/arch/arm/boot/zImage" ] || KBUILD="$W/build/linux-alpine"
 KHDR=${KHDR:-$KBUILD/usr/include}
-[ -f "$KHDR/linux/types.h" ] || KHDR="$W/linux-build-alpine/usr/include"
+[ -f "$KHDR/linux/types.h" ] || KHDR="$W/build/linux-alpine/usr/include"
 STAGE="$T/stage"
 ROOT="$T/root"
 size_of() { wc -c < "$1" | tr -d ' '; }
@@ -74,7 +72,7 @@ linux_only() {
 	echo "step $1 needs Linux with apk-tools (see the head of this file): run it in the n72-alpine container"
 	exit 1
 }
-VERSION="0.$(date -u +%Y%m%d).$((10#$(date -u +%H%M)))"
+VERSION=${N72_PKG_VER:-"0.$(date -u +%Y%m%d).$((10#$(date -u +%H%M)))"}
 
 say() { printf '\n== %s\n' "$*"; }
 has_step() { case " $STEPS " in *" $1 "*) return 0;; esac; return 1; }
@@ -109,16 +107,8 @@ build_programs() {
 	say "device tools"
 	mkdir -p "$TOOLS_OUT"
 	local f
-	for f in video/n72h264 video/n72mpvd video/n72scale video/n72shell video/n72touch video/n72vlayer \
-		 audio/n72tone audio/n72amc nand/n72-img; do
-		$CC -O2 -static -Wall -idirafter "$KHDR" -o "$TOOLS_OUT/${f#*/}" \
-			"$W/n72-ramboot/tools/$f.c" -lm 2>&1 | grep -E 'error' || true
-		[ -x "$TOOLS_OUT/${f#*/}" ] || { echo "failed: $f"; exit 1; }
-		${CROSS}strip "$TOOLS_OUT/${f#*/}"
-	done
-	# our own small tools (pkg/n72-tools/src)
-	for f in "$A"/pkg/n72-tools/src/*.c; do
-		$CC -O2 -static -Wall -idirafter "$KHDR" -o "$TOOLS_OUT/$(basename "$f" .c)" "$f"
+	for f in "$A"/pkg/n72-debug/src/*.c "$A"/pkg/n72-tools/src/*.c; do
+		$CC -O2 -static -Wall -idirafter "$KHDR" -o "$TOOLS_OUT/$(basename "$f" .c)" "$f" -lm
 		${CROSS}strip "$TOOLS_OUT/$(basename "$f" .c)"
 	done
 	# n72-player: GStreamer (linked against the system's, not static)
@@ -140,7 +130,7 @@ build_programs() {
 
 # GStreamer's headers in the cross sysroot: Alpine's gstreamer-dev and our
 # lean gst-plugins-base-dev (Alpine's pulls in Mesa); packages cached in
-# alpine-work/apk-cache, so later builds need no network.
+# build/alpine/apk-cache, so later builds need no network.
 sysroot_gst() {
 	[ -f "$SYSROOT/usr/lib/pkgconfig/gstreamer-video-1.0.pc" ] && [ -f "$SYSROOT/usr/lib/pkgconfig/fdk-aac.pc" ] && return 0
 	# The cached packages unpacked as they are (an .apk is a tar.gz; no
@@ -150,7 +140,7 @@ sysroot_gst() {
 		tar -xzf "$f" -C "$SYSROOT" --exclude '.PKGINFO' --exclude '.SIGN.*' --exclude '.pre-*' --exclude '.post-*' --exclude '.trigger' 2>/dev/null || true
 	done
 	[ -f "$SYSROOT/usr/lib/pkgconfig/gstreamer-video-1.0.pc" ] && [ -f "$SYSROOT/usr/lib/pkgconfig/fdk-aac.pc" ] && return 0
-	echo "sysroot_gst: $SYSROOT lacks gstreamer-dev gst-plugins-base-dev fdk-aac-dev mpg123-dev, and alpine-work/apk-cache does not have them"
+	echo "sysroot_gst: $SYSROOT lacks gstreamer-dev gst-plugins-base-dev fdk-aac-dev mpg123-dev, and build/alpine/apk-cache does not have them"
 	echo "  (python3 -I n72-alpine/toolchain/sysroot-add.py --fetch PACKAGE... fetches from the Alpine mirror)"
 	exit 1
 }
@@ -170,21 +160,30 @@ stage_pkg() {	# stage_pkg NAME: fill $STAGE/NAME with the package's files
 		for f in $GLES_DEMOS; do rm -f "$d/usr/bin/$f"; done
 		rmdir "$d/usr/bin" 2>/dev/null || true ;;
 	n72-ui)
-		install -Dm 0755 "$W/n72-ui-build/n72-ui" "$d/usr/bin/n72-ui"
+		install -Dm 0755 "$W/build/n72-ui/n72-ui" "$d/usr/bin/n72-ui"
 		mkdir -p "$d/usr/share/n72-ui/apps"
 		for f in "$W"/n72-ui/apps/*.app; do	# (built-in manifests, if any)
 			[ -f "$f" ] && install -m 0644 "$f" "$d/usr/share/n72-ui/apps/"
 		done
-		# a demo clip for Files (root/Videos/Demo.mp4), if there is one (not in git): MP4, for
-		# n72-video (a raw .h264 stream has no timing)
-		[ -f "$W/n72-ramboot/tools/video/demo.mp4" ] &&
-			install -m 0644 "$W/n72-ramboot/tools/video/demo.mp4" "$d/usr/share/n72-ui/demo.mp4"
+		[ -f "$LOCAL/demo.mp4" ] &&
+			install -m 0644 "$LOCAL/demo.mp4" "$d/usr/share/n72-ui/demo.mp4"
 		;;
 	n72-browser)
 		# n72-browser/build.sh (run first) cross-builds it: NetSurf + our front end
-		[ -x "$W/n72-browser-build/out/n72/usr/bin/netsurf-n72" ] ||
+		[ -x "$W/build/n72-browser/out/n72/usr/bin/netsurf-n72" ] ||
 			{ echo "no browser build: sh n72-browser/build.sh"; exit 1; }
-		cp -a "$W/n72-browser-build/out/n72/." "$d/" ;;
+		cp -a "$W/build/n72-browser/out/n72/." "$d/" ;;
+	n72-retro)
+		[ -d "$W/build/n72-retro/out-gpl/usr/bin" ] ||
+			{ echo "no n72-retro GPL build: sh n72-retro/build.sh retroarch ... apk-gpl"; exit 1; }
+		cp -a "$W/build/n72-retro/out-gpl/." "$d/" ;;
+	n72-touchhle)
+		local th="$W/touchHLE/target/arm-unknown-linux-musleabihf/release/touchHLE"
+		[ -x "$th" ] || { echo "no touchHLE binary at $th"; exit 1; }
+		install -Dm 0755 "$th" "$d/usr/bin/touchHLE"
+		[ -f "$W/touchHLE/n72/n72-touchhle" ] && install -Dm 0755 "$W/touchHLE/n72/n72-touchhle" "$d/usr/bin/n72-touchhle"
+		[ -f "$W/touchHLE/n72/alsoft.conf" ] && install -Dm 0644 "$W/touchHLE/n72/alsoft.conf" "$d/usr/share/touchhle/alsoft.conf"
+		;;
 	n72-tools)
 		mkdir -p "$d/usr/bin"
 		for f in "$TOOLS_OUT"/*; do	# all but the diagnostics (n72-debug)
@@ -203,13 +202,13 @@ stage_pkg() {	# stage_pkg NAME: fill $STAGE/NAME with the package's files
 			[ -f "$GLES_STAGE/usr/bin/$f" ] && cp -a "$GLES_STAGE/usr/bin/$f" "$d/usr/bin/"
 		done ;;
 	n72-firmware)
-		local dump="$W/n72-ramboot/ios-dump" fw="$d/lib/firmware"
+		local dump="$LOCAL/ios-dump" fw="$d/lib/firmware"
 		mkdir -p "$fw/apple" "$fw/brcm"
 		install -m 0644 "$dump/firmware/multitouch/Z2F53-0x0051.bin" "$fw/apple/z2-n72.bin"
 		install -m 0644 "$dump/multi-touch-calibration.bin" "$fw/apple/z2-n72-cal.bin"
 		install -m 0644 "$dump/firmware/wifi/4325b0/default.bin" "$fw/brcm/brcmfmac4325-sdio.bin"
 		install -m 0644 "$dump/firmware/wifi/4325b0/bcm94325sdgmdl2.txt" "$fw/brcm/brcmfmac4325-sdio.txt"
-		cp -R "$W/n72-firmware/apple-mbx" "$W/n72-firmware/s5l8720-fmss" "$fw/"
+		cp -R "$LOCAL/firmware/apple-mbx" "$LOCAL/firmware/s5l8720-fmss" "$fw/"
 		# AMC audio coprocessor codecs, placed for the SRAM (s5l8720-amc)
 		python3 -I "$A/tools/amc-fw-from-kext.py" \
 			"$dump/AppleAMC_r2/kext.bin" "$fw/apple" >/dev/null
@@ -225,6 +224,7 @@ mkpkg() {	# mkpkg NAME DESCRIPTION [extra -I fields...]
 	# what each package holds (the repos' LICENSE and NOTICE files)
 	case $n in
 	n72-browser) lic="GPL-2.0-only" ;;			# NetSurf and its front end
+	n72-retro) lic="GPL-3.0-or-later AND GPL-2.0-only AND CC-BY-4.0" ;;
 	n72-firmware) lic="custom" ;;				# Apple's and Broadcom's, local only
 	n72-tools) lic="MIT AND LGPL-2.1-or-later" ;;		# libgstamc.so is the LGPL part
 	n72-gles) lic="MIT AND Apache-2.0" ;;			# Khronos headers
@@ -235,49 +235,89 @@ mkpkg() {	# mkpkg NAME DESCRIPTION [extra -I fields...]
 	stage_pkg "$n"
 	apk mkpkg --sign-key "$KEY" -F "$STAGE/$n" -o "$REPO/$ARCH/$n-$VERSION-r0.apk" \
 		-I "name:$n" -I "version:$VERSION-r0" -I "arch:$ARCH" -I "description:$desc" \
-		-I "license:$lic" -I "origin:$n" -I "url:local" "$@"
+		-I "license:$lic" -I "origin:$n" -I "url:https://github.com/n72-linux/$n" "$@"
 	echo "$n-$VERSION-r0"
 }
 
-build_packages() {
-	linux_only packages
+ensure_signing_key() {
 	if [ ! -f "$KEY" ]; then
-		say "new signing key $KEY"
+		say "new ephemeral signing key $KEY"
+		mkdir -p "$(dirname "$KEY")"
 		openssl genrsa -out "$KEY" 2048 2>/dev/null
 		chmod 0600 "$KEY"
 	fi
 	openssl rsa -in "$KEY" -pubout -out "$OUT/$KEYNAME" 2>/dev/null
 	mkdir -p "$REPO/$ARCH"
-	# the packages made here, not the aports' (n72-yt is one: build-aport.sh)
-	local n
-	for n in n72-base n72-gles n72-ui n72-tools n72-firmware n72-browser n72-debug; do
-		rm -f "$REPO/$ARCH/$n"-[0-9]*.apk
-	done
-	say "packages $VERSION"
-	mkpkg n72-gles "OpenGL ES 1.1, EGL and GBM on the N72's PowerVR MBX Lite" \
-		-I "provides:so:libEGL.so.1=1 so:libGLESv1_CM.so.1=1 so:libgbm.so.1=1 so:libn72gles.so.1=1" \
-		-I "provider-priority:100" \
-		-I "depends:so:libc.musl-armhf.so.1"
-	mkpkg n72-ui "Touch launcher for the iPod touch 2G" \
-		-I "depends:openrc n72-tools n72-yt gst-plugins-bad>=1.28.3-r51"
-	mkpkg n72-tools "iPod touch 2G tools: video player, sound test tone, NAND image, AMC decoder" \
-		-I "depends:gstreamer libdrm gst-plugins-base gst-plugins-good gst-plugins-bad fdk-aac mpg123-libs"
-	mkpkg n72-browser "Web browser for the iPod touch 2G (NetSurf with a touch front end)" \
-		-I "depends:libcurl libpng libjpeg-turbo libwebp expat freetype font-dejavu ca-certificates-bundle curl"
-	mkpkg n72-firmware "Firmware for the iPod touch 2G (from this device; local only)"
-	mkpkg n72-base "iPod touch 2G: services (USB networking, Wi-Fi, zram)" \
-		-I "depends:openrc iproute2-minimal wpa_supplicant wpa_supplicant-openrc iw alsa-utils n72-firmware"
-	mkpkg n72-debug "iPod touch 2G bring-up: decoder, display, touch and AMC tests, GL demos, kexec, USB clock, rescue telnet" \
-		-I "depends:n72-base n72-gles kexec-tools busybox-extras" \
-		-I "replaces:n72-tools n72-gles n72-base"	# its files were theirs: an upgrade must not refuse
-	# apk v3 index (signed), under the name apk looks for in a repository
+}
+
+mkindex() {
 	mkdir -p "$T/keys" && cp "$OUT/$KEYNAME" "$T/keys/"
-	(cd "$REPO/$ARCH" && apk mkndx --keys-dir "$T/keys" --sign-key "$KEY" -d "n72 local" \
+	(cd "$REPO/$ARCH" && apk mkndx --keys-dir "$T/keys" --sign-key "$KEY" -d "n72-linux packages" \
 		-o APKINDEX.tar.gz *.apk)
-	# apk fetches a package from <repo>/<its arch>/: noarch subpackages
-	# (*-openrc, *-doc of aports/ builds) sit in armhf/ as well
 	ln -sfn "$ARCH" "$REPO/noarch"
+}
+
+mkpkg_one() {
+	local n="$1"
+	local base_deps="openrc iproute2-minimal wpa_supplicant wpa_supplicant-openrc iw alsa-utils"
+	[ "$N72_FIRMWARE_MODE" = local ] && base_deps="$base_deps n72-firmware"
+	rm -f "$REPO/$ARCH/$n"-[0-9]*.apk
+	case "$n" in
+	n72-gles)
+		mkpkg n72-gles "OpenGL ES 1.1, EGL and GBM on the N72's PowerVR MBX Lite" \
+			-I "provides:so:libEGL.so.1=1 so:libGLESv1_CM.so.1=1 so:libgbm.so.1=1 so:libn72gles.so.1=1" \
+			-I "provider-priority:100" \
+			-I "depends:so:libc.musl-armhf.so.1" ;;
+	n72-ui)
+		mkpkg n72-ui "Touch launcher for the iPod touch 2G" \
+			-I "depends:openrc n72-tools n72-yt gst-plugins-bad>=1.28.3-r51" ;;
+	n72-tools)
+		mkpkg n72-tools "iPod touch 2G tools: video player, sound test tone, NAND image, AMC decoder" \
+			-I "depends:gstreamer libdrm gst-plugins-base gst-plugins-good gst-plugins-bad fdk-aac mpg123-libs" ;;
+	n72-browser)
+		mkpkg n72-browser "Web browser for the iPod touch 2G (NetSurf with a touch front end)" \
+			-I "depends:libcurl libpng libjpeg-turbo libwebp expat freetype font-dejavu ca-certificates-bundle curl" ;;
+	n72-retro)
+		mkpkg n72-retro "RetroArch and GPL-compatible libretro cores for the iPod touch 2G" \
+			-I "depends:alsa-lib zlib libdrm libudev-zero" ;;
+	n72-touchhle)
+		mkpkg n72-touchhle "touchHLE iPhone OS compatibility layer for the iPod touch 2G" \
+			-I "depends:sdl2 n72-gles" ;;
+	n72-firmware)
+		mkpkg n72-firmware "Firmware for the iPod touch 2G (extracted on device; local only)" ;;
+	n72-base)
+		mkpkg n72-base "iPod touch 2G: services (USB networking, Wi-Fi, zram)" \
+			-I "depends:$base_deps" ;;
+	n72-debug)
+		mkpkg n72-debug "iPod touch 2G bring-up: decoder, display, touch and AMC tests, GL demos, kexec, USB clock, rescue telnet" \
+			-I "depends:n72-base n72-gles kexec-tools busybox-extras" \
+			-I "replaces:n72-tools n72-gles n72-base" ;;
+	*) echo "unknown package $n"; exit 1 ;;
+	esac
+}
+
+build_packages() {
+	linux_only packages
+	ensure_signing_key
+	local pkgs="n72-base n72-gles n72-ui n72-tools n72-browser n72-debug" n
+	[ "$N72_FIRMWARE_MODE" = local ] && pkgs="$pkgs n72-firmware"
+	say "packages $VERSION (firmware=$N72_FIRMWARE_MODE)"
+	for n in $pkgs; do
+		mkpkg_one "$n"
+	done
+	mkindex
 	ls -l "$REPO/$ARCH"
+}
+
+build_package_single() {
+	local n="${1:?usage: build.sh package NAME [VERSION]}"
+	[ -n "${2:-}" ] && VERSION="$2"
+	linux_only "package $n"
+	ensure_signing_key
+	say "package $n $VERSION"
+	mkpkg_one "$n"
+	mkindex
+	ls -l "$REPO/$ARCH/$n"-*.apk
 }
 
 # -------------------------------------------------------------------- root
@@ -285,7 +325,8 @@ WORLD="alpine-base busybox-mdev-openrc iproute2-minimal
 	dropbear dropbear-openrc wpa_supplicant wpa_supplicant-openrc iw
 	chrony chrony-openrc alsa-utils alsa-lib e2fsprogs
 	bluez bluez-openrc dbus dbus-openrc bluez-alsa bluez-alsa-openrc bluez-alsa-utils
-	n72-base n72-gles n72-ui n72-tools n72-firmware n72-browser"
+	n72-base n72-gles n72-ui n72-tools n72-browser"
+[ "$N72_FIRMWARE_MODE" = local ] && WORLD="$WORLD n72-firmware"
 [ "${N72_DEBUG:-0}" = 1 ] && WORLD="$WORLD n72-debug"
 in_world() { case " $(echo $WORLD) " in *" $1 "*) return 0;; esac; return 1; }
 
@@ -302,7 +343,8 @@ build_root() {
 	cp /usr/share/apk/keys/$ARCH/*.pub "$ROOT/etc/apk/keys/"
 	cp "$OUT/$KEYNAME" "$ROOT/etc/apk/keys/"
 	printf '%s\n' "https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_VER/main" \
-		"https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_VER/community" > "$ROOT/etc/apk/repositories"
+		"https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_VER/community" \
+		"$N72_PKG_REPO" > "$ROOT/etc/apk/repositories"
 	echo "$ARCH" > "$ROOT/etc/apk/arch"
 	# shellcheck disable=SC2086
 	apk add -q -U --root "$ROOT" --arch "$ARCH" --initdb --keys-dir "$ROOT/etc/apk/keys" \
@@ -335,10 +377,12 @@ configure_root() {
 	EOF
 	# root shells on the screen's console and the dock UART, as before, with
 	# n72-debug (the file is not a package's: Alpine's own is replaced here)
-	in_world n72-debug || [ -f "$W/n72-authorized_keys" ] || {
-		echo "root: no n72-debug in WORLD and no n72-authorized_keys: the image would have no login at all"
-		exit 1
-	}
+	if [ "$N72_FIRMWARE_MODE" = local ]; then
+		in_world n72-debug || [ -f "$LOCAL/n72-authorized_keys" ] || {
+			echo "root: no n72-debug in WORLD and no local/n72-authorized_keys: the image would have no login at all"
+			exit 1
+		}
+	fi
 	local shells=
 	in_world n72-debug && shells='tty1::respawn:/bin/sh
 ttySAC0::respawn:/bin/sh
@@ -380,17 +424,17 @@ ttySAC0::respawn:/bin/sh
 	# SSH: keys only
 	echo 'DROPBEAR_OPTS="-s"' > "$R/etc/conf.d/dropbear"
 	mkdir -p "$R/etc/dropbear"
-	[ -f "$W/n72-dropbear-host-key" ] &&
-		install -m 0600 "$W/n72-dropbear-host-key" "$R/etc/dropbear/dropbear_ed25519_host_key"
-	if [ -f "$W/n72-authorized_keys" ]; then
+	[ -f "$LOCAL/n72-dropbear-host-key" ] &&
+		install -m 0600 "$LOCAL/n72-dropbear-host-key" "$R/etc/dropbear/dropbear_ed25519_host_key"
+	if [ -f "$LOCAL/n72-authorized_keys" ]; then
 		install -d -m 0700 "$R/root/.ssh"
-		install -m 0600 "$W/n72-authorized_keys" "$R/root/.ssh/authorized_keys"
+		install -m 0600 "$LOCAL/n72-authorized_keys" "$R/root/.ssh/authorized_keys"
 	fi
 
 	# Wi-Fi: this iPod's networks; networks added in Settings are saved
 	echo 'wpa_supplicant_args="-i wlan0 -D nl80211,wext"' > "$R/etc/conf.d/wpa_supplicant"
-	if [ -f "$W/n72-wpa_supplicant.conf" ]; then
-		install -Dm 0600 "$W/n72-wpa_supplicant.conf" "$R/etc/wpa_supplicant/wpa_supplicant.conf"
+	if [ "$N72_FIRMWARE_MODE" = local ] && [ -f "$LOCAL/n72-wpa_supplicant.conf" ]; then
+		install -Dm 0600 "$LOCAL/n72-wpa_supplicant.conf" "$R/etc/wpa_supplicant/wpa_supplicant.conf"
 		sed -i 's/^update_config=.*/update_config=1/' "$R/etc/wpa_supplicant/wpa_supplicant.conf"
 		grep -q '^update_config=' "$R/etc/wpa_supplicant/wpa_supplicant.conf" ||
 			sed -i '1a update_config=1' "$R/etc/wpa_supplicant/wpa_supplicant.conf"
@@ -400,12 +444,12 @@ ttySAC0::respawn:/bin/sh
 # ------------------------------------------------------------------- image
 build_image() {
 	linux_only image
-	say "image: ext4, $IMG_MIB MiB"
+	say "image: ext4, $IMG_MIB MiB (firmware=$N72_FIRMWARE_MODE)"
 	[ -x "$ROOT/sbin/init" ] || { echo "no root in $ROOT (step root first, same run)"; exit 1; }
-	(cd "$ROOT" && tar -czf "$OUT/rootfs-alpine.tar.gz" --numeric-owner .)
+	local sfx=
+	[ "$N72_FIRMWARE_MODE" = none ] && sfx="-base"
+	(cd "$ROOT" && tar -czf "$OUT/rootfs-alpine${sfx}.tar.gz" --numeric-owner .)
 	rm -f "$T/img"; truncate -s "${IMG_MIB}M" "$T/img"
-	# as build-rootimg-n72.sh: the journal is not zeroed (nothing reads a block
-	# of it before writing it), the inode tables are
 	mke2fs -q -t ext4 -L n72root -m 1 -N 65536 -J size=16 \
 		-E lazy_itable_init=0,lazy_journal_init=1,nodiscard,root_owner=0:0 \
 		-d "$ROOT" "$T/img"
@@ -413,15 +457,16 @@ build_image() {
 	dumpe2fs "$T/img" > "$T/dump" 2>/dev/null
 	debugfs -R "stat <8>" "$T/img" > "$T/journal" 2>/dev/null || true
 	python3 "$A/image/mkstream-n72.py" "$T/img" "$T/dump" "$T/journal" | gzip -6 \
-		> "$OUT/linux-root-alpine.strm.gz"
-	ls -l "$OUT/linux-root-alpine.strm.gz" "$OUT/rootfs-alpine.tar.gz"
+		> "$OUT/linux-root-alpine${sfx}.strm.gz"
+	ls -l "$OUT/linux-root-alpine${sfx}.strm.gz" "$OUT/rootfs-alpine${sfx}.tar.gz"
 }
 
 # --------------------------------------------------------------- initramfs
 build_initramfs() {
 	linux_only initramfs
-	say "initramfs (rescue system)"
-	local I="$T/initramfs"
+	say "initramfs (rescue system, firmware=$N72_FIRMWARE_MODE)"
+	local I="$T/initramfs" sfx="-alpine"
+	[ "$N72_FIRMWARE_MODE" = none ] && sfx="-base"
 	rm -rf "$I"; mkdir -p "$I/etc/apk/keys"
 	cp /usr/share/apk/keys/$ARCH/*.pub "$I/etc/apk/keys/"
 	echo "$ARCH" > "$I/etc/apk/arch"
@@ -433,50 +478,53 @@ build_initramfs() {
 	rm -rf "$I/etc/apk" "$I/lib/apk" "$I/var/cache" "$I/usr/share/apk" "$I/usr/share/man"
 	cp -a "$A/initramfs/." "$I/"
 	mkdir -p "$I/proc" "$I/sys" "$I/dev" "$I/tmp" "$I/run" "$I/root" "$I/mnt" "$I/newroot"
-	install -m 0755 "$TOOLS_OUT/n72-img" "$I/usr/bin/n72-img"
+	[ -x "$TOOLS_OUT/n72-img" ] && install -m 0755 "$TOOLS_OUT/n72-img" "$I/usr/bin/n72-img"
 	install -m 0755 "$A/pkg/n72-debug/files/usr/sbin/n72-kexec" "$I/usr/sbin/n72-kexec"
-	# Firmware needed before switch_root (NAND FTL, touch controller, and
-	# built-in Wi-Fi/BT drivers); MBX and AMC codecs load from rootfs later.
-	stage_pkg n72-firmware
-	mkdir -p "$I/lib/firmware/apple"
-	cp -a "$STAGE/n72-firmware/lib/firmware/s5l8720-fmss" \
-		"$STAGE/n72-firmware/lib/firmware/brcm" "$I/lib/firmware/"
-	cp -a "$STAGE/n72-firmware/lib/firmware/apple/z2-n72.bin" \
-		"$STAGE/n72-firmware/lib/firmware/apple/z2-n72-cal.bin" \
-		"$I/lib/firmware/apple/"
+	if [ "$N72_FIRMWARE_MODE" = local ]; then
+		stage_pkg n72-firmware
+		mkdir -p "$I/lib/firmware/apple"
+		cp -a "$STAGE/n72-firmware/lib/firmware/s5l8720-fmss" \
+			"$STAGE/n72-firmware/lib/firmware/brcm" "$I/lib/firmware/"
+		cp -a "$STAGE/n72-firmware/lib/firmware/apple/z2-n72.bin" \
+			"$STAGE/n72-firmware/lib/firmware/apple/z2-n72-cal.bin" \
+			"$I/lib/firmware/apple/"
+	fi
 	echo "root:x:0:0:root:/root:/bin/sh" > "$I/etc/passwd"
 	echo "root:x:0:" > "$I/etc/group"
 	echo "/bin/sh" > "$I/etc/shells"
 	mkdir -p "$I/etc/dropbear"
-	[ -f "$W/n72-dropbear-host-key" ] &&
-		install -m 0600 "$W/n72-dropbear-host-key" "$I/etc/dropbear/dropbear_ed25519_host_key"
-	if [ -f "$W/n72-authorized_keys" ]; then
-		install -d -m 0700 "$I/root/.ssh"
-		install -m 0600 "$W/n72-authorized_keys" "$I/root/.ssh/authorized_keys"
+	if [ "$N72_FIRMWARE_MODE" = local ]; then
+		[ -f "$LOCAL/n72-dropbear-host-key" ] &&
+			install -m 0600 "$LOCAL/n72-dropbear-host-key" "$I/etc/dropbear/dropbear_ed25519_host_key"
+		if [ -f "$LOCAL/n72-authorized_keys" ]; then
+			install -d -m 0700 "$I/root/.ssh"
+			install -m 0600 "$LOCAL/n72-authorized_keys" "$I/root/.ssh/authorized_keys"
+		fi
 	fi
 	chown -R 0:0 "$I"
-	(cd "$I" && find . | cpio -o -H newc --quiet | gzip -9) > "$OUT/initramfs-alpine.cpio.gz"
-	echo "$(du -sh "$I" | cut -f1) -> $(size_of "$OUT/initramfs-alpine.cpio.gz") bytes"
+	(cd "$I" && find . | cpio -o -H newc --quiet | gzip -9) > "$OUT/initramfs${sfx}.cpio.gz"
+	echo "$(du -sh "$I" | cut -f1) -> $(size_of "$OUT/initramfs${sfx}.cpio.gz") bytes"
 }
 
 # --------------------------------------------------------------------- itb
 build_itb() {
 	say "itb"
-	local K="$KBUILD/arch/arm/boot" D="$T/itb" mk
+	local K="$KBUILD/arch/arm/boot" D="$T/itb" mk iram="$OUT/initramfs-alpine.cpio.gz"
+	[ -f "$iram" ] || iram="$OUT/initramfs-base.cpio.gz"
 	[ -f "$K/zImage" ] || { echo "no $K/zImage: build the kernel first (sh n72-alpine/toolchain/kernel.sh)"; exit 1; }
-	[ -f "$OUT/initramfs-alpine.cpio.gz" ] || { echo "no $OUT/initramfs-alpine.cpio.gz (step initramfs, in the container)"; exit 1; }
+	[ -f "$iram" ] || { echo "no initramfs in $OUT (step initramfs, in the container)"; exit 1; }
 	# mkimage: the system's, or the one a U-Boot build left; it runs dtc,
 	# which the kernel build has
 	mk=$(command -v mkimage || true)
-	[ -n "$mk" ] || for mk in "$W"/u-boot-n72/build-n72*/tools/mkimage ""; do [ -x "$mk" ] && break; done
-	[ -n "$mk" ] || { echo "no mkimage: build u-boot-n72 (its tools/mkimage) or brew install u-boot-tools"; exit 1; }
+	[ -n "$mk" ] || for mk in "$W"/build/u-boot*/tools/mkimage "$W"/u-boot/build-n72*/tools/mkimage ""; do [ -x "$mk" ] && break; done
+	[ -n "$mk" ] || { echo "no mkimage: build u-boot (its tools/mkimage) or brew install u-boot-tools"; exit 1; }
 	command -v dtc >/dev/null || PATH="$KBUILD/scripts/dtc:$PATH"
 	command -v dtc >/dev/null || { echo "no dtc (the kernel build has scripts/dtc/dtc)"; exit 1; }
 	echo "kernel #$(cat "$KBUILD/.version" 2>/dev/null) from $KBUILD"
 	rm -rf "$D"; mkdir -p "$D"
 	cp "$K/zImage" "$D/zImage-n72"
 	cp "$K/dts/samsung/s5l8720-n72.dtb" "$D/s5l8720-n72.dtb"
-	cp "$OUT/initramfs-alpine.cpio.gz" "$D/initramfs-n72.cpio.gz"
+	cp "$iram" "$D/initramfs-n72.cpio.gz"
 	cp "$A/image/kernel_fdt_n72.its" "$D/"
 	(cd "$D" && "$mk" -f kernel_fdt_n72.its "${ITB:-$OUT/n72-alpine.itb}" >/dev/null)
 	local n; n=$(size_of "${ITB:-$OUT/n72-alpine.itb}")
@@ -485,6 +533,13 @@ build_itb() {
 	# what n72-kexec fetches, beside the itb
 	[ -n "$ITB" ] || cp "$D/zImage-n72" "$D/s5l8720-n72.dtb" "$OUT/"
 }
+
+case "${1:-}" in
+package)
+	shift
+	build_package_single "$@"
+	exit 0 ;;
+esac
 
 has_step programs && build_programs
 has_step packages && build_packages

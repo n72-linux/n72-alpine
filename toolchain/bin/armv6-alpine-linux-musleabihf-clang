@@ -6,7 +6,7 @@
 # clang-built program needs nothing from toolchain/gcc-*.
 # Invoked as ...-clang++ it is clang++.
 H=$(cd "$(dirname "$0")" && pwd)
-SYSROOT=${N72_SYSROOT:-$H/../../../alpine-work/sysroot-armhf}
+SYSROOT=${N72_SYSROOT:-$H/../../../build/alpine/sysroot-armhf}
 BREW=${HOMEBREW_PREFIX:-/opt/homebrew}
 CLANG=${N72_CLANG:-$BREW/opt/llvm/bin/clang}
 case "$(basename "$0")" in *++) CLANG=$CLANG++ ;; esac

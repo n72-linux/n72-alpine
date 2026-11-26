@@ -3,11 +3,11 @@
 # apk with the packages' armhf scripts run under qemu-arm, the ext4 image,
 # the initramfs with its root-owned files) and for abuild in an armhf root
 # (aports/build-aport.sh). No compilers: everything is compiled on the Mac
-# (toolchain/README.md) and this container only packs what alpine-work/
+# (toolchain/README.md) and this container only packs what build/alpine/
 # already holds.
 #   docker build -t n72-alpine n72-alpine/docker
 #   docker run --rm --privileged n72-alpine n72-binfmt      # once per Docker VM boot
-#   docker run --rm -v ~/n72-linux:/work n72-alpine bash n72-alpine/build.sh packages root image initramfs
+#   docker run --rm -v "$PWD":/work n72-alpine bash n72-alpine/build.sh packages root image initramfs
 # (Building this image downloads Alpine packages.)
 FROM alpine:3.24
 RUN apk add --no-cache \

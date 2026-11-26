@@ -6,7 +6,7 @@
     python3 -I n72-alpine/toolchain/sysroot-add.py --list
 
 An .apk (v2) is three gzip streams: signature, control (.PKGINFO), data.
-The data is unpacked into the sysroot (alpine-work/sysroot-armhf, or
+The data is unpacked into the sysroot (build/alpine/sysroot-armhf, or
 N72_SYSROOT). Files that are already there are kept, so the sysroot other
 builds use does not change under them; only what is missing arrives.
 
@@ -24,8 +24,8 @@ pulled in; aarch64 packages in it, for host tools, are skipped).
 import gzip, io, os, re, sys, tarfile, urllib.request
 
 W = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
-SYSROOT = os.environ.get("N72_SYSROOT", os.path.join(W, "alpine-work", "sysroot-armhf"))
-CACHE = os.path.join(W, "alpine-work", "apk-cache")
+SYSROOT = os.environ.get("N72_SYSROOT", os.path.join(W, "build", "alpine", "sysroot-armhf"))
+CACHE = os.path.join(W, "build", "alpine", "apk-cache")
 MIRROR = os.environ.get("N72_APK_MIRROR", "https://dl-cdn.alpinelinux.org/alpine/v3.24")
 ARCHES = ("armhf", "noarch")
 

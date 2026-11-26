@@ -12,7 +12,7 @@ slower (ARM1176: 16 KB I-cache). Other hot code has had no such tuning.
 
 ## 1. Rank first (one device slot, ~45 min)
 
-Kexec alpine-work/kx/zImage-n72.k39perf (perf events), then a system-wide
+Kexec build/alpine/kx/zImage-n72.k39perf (perf events), then a system-wide
 `perf record -a -e cpu-clock` of each workload, panel on:
 
 - n72-ui: list scroll (Files /usr/lib), Logs scroll, home paging, keyboard
