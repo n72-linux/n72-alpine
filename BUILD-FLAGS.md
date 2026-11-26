@@ -25,10 +25,10 @@ GCC can build it:
 
 - `armv6-alpine-linux-musleabihf-gcc` is now really gcc: GCC 16.2.0 with
   GNU binutils 2.47, built from source against the Alpine armhf sysroot.
-  It is the default compiler of every build script (`N72_CC=gcc`).
+  It is the default compiler of every C/C++ build script (`N72_CC=gcc`).
 - `armv6-alpine-linux-musleabihf-clang` is Homebrew clang (LLVM 23) + lld
-  (`N72_CC=clang`): for what gcc cannot build (touchHLE's Rust is rustc)
-  and for the builds whose profile is clang's.
+  (`N72_CC=clang`): the default in `touchHLE/n72/env.sh` (`rustc` + `clang 23`
+  with `-flto`), and optional for the builds whose profile is clang's.
 - Kernel and U-Boot: Homebrew `arm-none-eabi-gcc` 16.2.0.
 
 Before that, `...-gcc` in the n72-alpine image was a clang 22 wrapper
@@ -37,16 +37,16 @@ n72-alpine tools were clang -O2), and real gcc was Alpine armhf gcc 15.2
 under qemu (the game cores, the aports). gcc -O2 beat clang -O2 by 8-11 %
 on the cores.
 
-**A profile belongs to its compiler.** The table below is what is installed
-and measured, and the installed binaries are still the old compilers'
-builds. A gcc 16 build of a profiled program has no profile yet: n72-ui
-and libn72gles would need gcc profiles from the device (their build files
-have the gcc path: `PGO_GEN=1`, then `pgo/gcc/*.gcda`), the cores new ones
-in `n72-retro/pgo-gcc16` (gcc 16 rejects gcc 15.2's `.gcda`). Until then
-gcc builds of those are -O2 without a profile, `N72_CC=clang` gives the
-profiled clang builds, and which one goes on the device is an A/B like any
-other. touchHLE is rustc (opt-level) plus the cross gcc for OpenAL Soft
-(clang before; `N72_CC=clang` for its profiled variants).
+**A profile belongs to its compiler.** The table below records the measured
+defaults currently built by each script: `n72-ui` builds with GCC 16
+`-O3 -flto=auto -fno-stack-protector`, `libn72gles` builds with GCC 16
+`-O2 -fno-stack-protector`, `n72-retro` defaults to GCC 16 `-O3 + LTO` for
+`snes9x2002`, `quicknes`, and `gpsp` (`-O3` for `gambatte`, `-Os + LTO` for
+RetroArch), and `touchHLE` builds with `rustc 1.99` + `clang 23` (`-O2` with
+fat LTO and `-flto`). Generating GCC 16 profiles later would use
+`PGO_GEN=1` (`pgo/gcc/*.gcda` for `n72-ui` / `libn72gles`, `pgo-gcc16/` for
+cores; gcc 16 rejects gcc 15.2's `.gcda`); `N72_CC=clang` selects the
+existing clang-profiled builds where present.
 
 **Stack protector.** The cross gcc has Alpine's defaults, among them
 `-fstack-protector-strong`; Homebrew clang has not. Keeping SSP on the

@@ -27,7 +27,8 @@ none; BUILD-FLAGS.md) and C23 (`-std=gnu23`; clang: gnu17). Its sysroot is
 
 `N72_CC=gcc|clang` chooses the compiler in n72-gles' Makefile, n72-ui's
 `build.sh`, `n72-alpine/build.sh`, `n72-retro/build.sh`,
-`n72-browser/build.sh` and touchHLE's `n72/env.sh`. The default is gcc.
+`n72-browser/build.sh` and touchHLE's `n72/env.sh`. The default is `gcc`
+everywhere except `touchHLE/n72/env.sh`, which defaults to `N72_CC=clang`.
 
 ### The C++ and gcc runtime
 
@@ -49,43 +50,41 @@ Nothing has to be installed on the iPod for a gcc 16 build to run.
 |---|---|---|
 | kernel | `sh n72-alpine/toolchain/kernel.sh` -> `build/linux/` | arm-none-eabi-gcc; host tools gcc-16 |
 | kernel uapi headers | `sh n72-alpine/toolchain/kernel.sh headers` | |
-| U-Boot | `sh n72-alpine/toolchain/uboot.sh O=build-n72 ...` | arm-none-eabi-gcc; host tools gcc-16 |
+| U-Boot | `sh n72-alpine/toolchain/uboot.sh` -> `build/u-boot/` | arm-none-eabi-gcc; host tools gcc-16 |
 | FIT image | `bash n72-alpine/build.sh itb` (kernel of `build/linux`, the existing initramfs) | |
 | n72-gles | `make -C n72-gles` | gcc |
 | n72-ui | `sh n72-ui/build.sh` | gcc |
 | device tools, n72-player, gst-amc | `bash n72-alpine/build.sh programs` | gcc |
 | RetroArch and the cores | `sh n72-retro/build.sh [STEP...]` | gcc |
 | NetSurf + our front end | `sh n72-browser/build.sh` | gcc |
-| touchHLE | `. touchHLE/n72/env.sh && cargo build ...` | rustc (LLVM) for the Rust code: **no GCC front end can build it**; gcc for OpenAL Soft and the link |
+| touchHLE | `. touchHLE/n72/env.sh && cargo build ...` | rustc (LLVM) + clang 23 (`N72_CC=clang` default; `N72_CC=gcc` optional) |
 | n72-string tests, small tools | `make` / `...-gcc` directly | gcc |
 
 ## What still is not GCC, or not on the Mac
 
-- **Rust (touchHLE)**: rustc is LLVM. Its C and C++ parts and the link use
-  the cross gcc; `N72_CC=clang` gives the old all-LLVM build, which
-  `n72/pgo/build.sh`'s profiled and LTO variants need.
-- **iOS-side programs (`n72-uboot-loader`, `ios-tc/physread`)**: Mach-O for armv6. GCC
-  has no such target and macOS's own linker refuses armv6, so these stay
-  clang + cctools ld64 + ldid in the `ios-armv6-tc` Docker image (the one
-  image left; `ios-tc/ios-armv6-tc.image.tar.gz` is a saved copy of it,
-  `docker load` restores it without a rebuild).
+- **Rust (touchHLE)**: rustc is LLVM; `touchHLE/n72/env.sh` defaults to
+  `N72_CC=clang` (`-O2`, fat LTO, `cgu=1`), matching `n72/pgo/build.sh`
+  (`N72_CC=gcc` selects the cross gcc for OpenAL Soft and linking).
+- **iOS-side programs (`n72-uboot-loader`, `touchHLE/n72/mediatest`)**: Mach-O
+  for armv6. GCC has no such target and macOS's own linker refuses armv6, so
+  these stay clang + cctools ld64 + ldid in the `ios-armv6-tc` Docker image
+  (`docker build -t ios-armv6-tc -f n72-alpine/docker/Dockerfile.ios-armv6 n72-alpine/docker`;
+  beside `n72-alpine/docker/Dockerfile` and `Dockerfile.toolchain`).
 - **Profile-guided builds, until the profiles are made again.** A profile
-  belongs to the compiler that wrote it. n72-ui and libn72gles have clang
-  profiles (`pgo/*.profdata`): their gcc builds are -O2 (+ LTO for n72-ui)
-  without a profile, and `N72_CC=clang` gives the profiled clang builds
-  (the kind that is on the device). The cores' profiles in `n72-retro/pgo` are gcc
-  15.2's; gcc 16 cannot read them, so fceumm, snes9x2005 and snes9x2002
-  build at plain -O2 until `n72-retro/pgo-gcc16/` exists. Training needs the
-  device, or qemu-arm on Linux for the cores. Whether a gcc build replaces a
-  clang one on the device is the usual A/B (BUILD-FLAGS.md).
+  belongs to the compiler that wrote it. `n72-ui` and `libn72gles` have clang
+  profiles (`pgo/*.profdata`, used when `N72_CC=clang`); by default `n72-ui`
+  builds with GCC 16 `-O3 -flto=auto -fno-stack-protector`, `libn72gles` builds
+  with `-O2 -fno-stack-protector`, and in `n72-retro` `snes9x2002`/`quicknes`/
+  `gpsp` default to `-O3 + LTO` (`gambatte` `-O3`, others `-O2`). Training a
+  GCC 16 profile (`pgo/gcc/*.gcda` or `n72-retro/pgo-gcc16/`) needs the device,
+  or qemu-arm on Linux for cores.
 - **Packing: apk packages, the root image, the initramfs** (`build.sh
   packages root image initramfs`) and **aports** (`aports/build-aport.sh`:
   abuild in an armhf root under qemu, Alpine's own gcc 15.2 for musl,
-  bluez-alsa, the GStreamer plugins, n72-yt). These need Linux with
+  bluez-alsa, the GStreamer plugins, n72-yt, sdl2). These need Linux with
   apk-tools, root ownership, device nodes and armhf package scripts; they
   are packing and Alpine's packaging tool, not something a compiler on the
-  Mac replaces. `docker/Dockerfile` is the (now compiler-less) image for
-  them; it has not been rebuilt since the old one was deleted.
+  Mac replaces. `docker/Dockerfile` is the compiler-less image for them.
 - **Tests under qemu-arm** (`n72-string make check`, the browser's
   `qemu-*.sh`, `pgotrain.sh` under qemu): Linux user-mode emulation, which
   macOS does not have.
@@ -114,36 +113,31 @@ the result's `readelf -d ... | grep NEEDED` with what the device has.
 ## Notes
 
 - GNU make is `gmake` (Homebrew); macOS's `make` is 3.81. GNU sed is `gsed`.
-- Kits for the iPod (`n72-retro/build.sh kit`, the browser's phase 0 kit)
+- Kits for the iPod (`n72-retro/build.sh kit`, `n72-retro/build.sh kit-gpl`,
+  and the browser's phase 0 kit)
   are packed on the Mac by `roottar.py`: every entry 0:0, only the payload
   directory, no macOS metadata, `./` and `root` refused (macOS's own `tar`
   is never used because it could alter `/root` ownership; kits are still
   unpacked with `-C /root`).
 
-## What the output directories hold
+## Output layout (`build/`)
 
-The usual output paths now hold **gcc 16.2 builds that have never run on
-the iPod**. The builds that were there (what the device has, or close to
-it) were kept beside them:
+Every repo writes out-of-tree under `$W/build/`:
 
-| output (gcc 16.2, untested) | the earlier build |
+| output | built by |
 |---|---|
-| `build/n72-ui/` | `build/n72-ui.clang23/` (Mac clang 23, installed 53ce387) |
-| `n72-gles/build/`, `bin/` | `n72-gles/build.clang23/` |
-| `build/n72-retro/out/`, `debug/`, `n72-retro-kit.tar.gz` | `out.container-2026-11/`, `debug.container-2026-11/`, `n72-retro-kit.container-2026-11.tar.gz` |
-| `build/n72-browser/out/`, `debug/` | `out.container-2026-11/`, `debug.container-2026-11/` |
-| `build/alpine/tools/`, `gst-amc/`, `gles-stage/` | not kept: the last packages in `build/alpine/repo/armhf` (n72-tools, n72-gles) have them |
-| `touchHLE/target/n72-gcc/` | `touchHLE/target/arm-unknown-linux-musleabihf/` is untouched (clang, c1c8834) |
-| `build/linux/` (#72, same source as #70) | `build/linux-alpine/` (#70, the default kernel); `build/alpine/n72-alpine.itb` is untouched, the Mac-built test image is `toolchain/n72-mac-test.itb` |
+| `build/linux/`, `build/u-boot/` | `toolchain/kernel.sh`, `toolchain/uboot.sh` |
+| `build/alpine/` (`tools/`, `gst-amc/`, `gles-stage/`, `repo/`, `*.itb`, `*.strm.gz`, `*.cpio.gz`) | `n72-alpine/build.sh` |
+| `build/n72-ui/` (or `build/n72-ui-clang/`, `build/n72-ui-debug/`) | `n72-ui/build.sh` |
+| `n72-gles/build/`, `bin/` (`build-clang/`, `bin-clang/` for clang) | `make -C n72-gles` |
+| `build/n72-retro/out/`, `out-gpl/`, `n72-retro-kit*.tar.gz` | `sh n72-retro/build.sh` |
+| `build/n72-browser/out/`, `debug/` | `sh n72-browser/build.sh` |
+| `touchHLE/target/armv6-n72-musleabihf/` (`touchHLE/n72/env.sh`) | `cargo build` |
 
-`N72_CC=clang` builds go to their own directories (`build/n72-ui-clang/`,
-`n72-gles/build-clang/`). Checked against the installed n72-ui: 311 of its
-313 objects come out byte for byte the same; the two that differ (main.o,
-mbx_gpu.o) include sources that changed after that build.
+- `N72_CC=clang` builds go to their own directories (`build/n72-ui-clang/`,
+  `n72-gles/build-clang/`).
 - The kernel build prints `find: -printf: unknown primary` once (macOS
   find, in `usr/gen_initramfs.sh` for the empty built-in initramfs); the
   image is not affected (`brew install findutils` silences it: kernel.sh
   uses GNU find when it is there).
 - Do not edit a build script while it runs: sh reads it as it goes.
-- Nothing built here has been run: macOS has no qemu-arm, and the first
-  gcc 16 binaries still have to be tried on the iPod.

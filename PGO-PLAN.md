@@ -1,37 +1,33 @@
 # Profile-guided rebuilds of hot userspace
 
-(The flag rule itself, norm and exceptions, is in BUILD-FLAGS.md.)
-
-Queued behind current work: the text-jank and motion-wallpaper-paging
-reviews and merges, the n72-alpine.itb rebuild with kernel #39, and the
-suspend-to-RAM tests with the user present.
+(The current flag policy, measured defaults, and status live in `BUILD-FLAGS.md`.)
 
 Why: RetroArch's cores got 17% faster per frame with gcc -O3 + PGO (SNES
 16.7 -> 13.9 ms, NES 18.1 -> 15.1) over clang -O2, while -O3 alone was
-slower (ARM1176: 16 KB I-cache). Other hot code has had no such tuning.
+slower (ARM1176: 16 KB I-cache).
 
 ## 1. Rank first (one device slot, ~45 min)
 
-Kexec build/alpine/kx/zImage-n72.k39perf (perf events), then a system-wide
+Boot a perf-enabled `zImage` (`kexec` or FIT), then run a system-wide
 `perf record -a -e cpu-clock` of each workload, panel on:
 
 - n72-ui: list scroll (Files /usr/lib), Logs scroll, home paging, keyboard
 - music: n72-player playing an AAC/MP3 file (decoder, dmix, GStreamer)
 - YouTube: one video (curlhttpsrc, audio decode; H.264 is hardware)
-- Spore under the native runner (OpenAL Soft, dmix, touchHLE host code)
+- Spore under touchHLE (OpenAL Soft, dmix, touchHLE host code)
 - RetroArch SNES with audio (frontend audio conversion and resampler)
 - NetSurf: one heavy page load and a scroll (libcss, hubbub/libdom,
   duktape, libjpeg-turbo/libpng/zlib)
 
 `perf report --sort dso,sym` per workload; rank DSOs by share of CPU
-time. Back to the kx default pair after.
+time. Return to the default kernel after.
 
 ## 2. Rebuild in rank order
 
 For each library that holds a real share:
 
-- Build in the n72-alpine container (aport or project build), with a
-  1 GB tmpfs at most (colima VM: 3.8 GB).
+- Build natively on the Mac (`toolchain/README.md`) or via `aports/build-aport.sh`
+  for Alpine packages.
 - Training build `-fprofile-generate`, run the same workload on the
   device, collect .gcda (a long-running daemon needs an explicit
   __gcov_dump; n72-ui re-raises SIGTERM, so add a dump on exit there).
@@ -43,17 +39,11 @@ For each library that holds a real share:
   checksums, audio bit-exact where the path allows). No quality settings
   change (resampler quality, decoder accuracy).
 
-Expected candidates, before the ranking: n72-ui (LVGL blending ~19%,
-style lookups ~10% of a scroll), RetroArch frontend audio path, OpenAL
-Soft and alsa-lib dmix, NetSurf and its image decoders, the software
-audio decoders. Skip: n72-gles (already PGO), musl memcpy and OpenSSL
-AES (assembly), the kernel.
-
 ## 3. Ship
 
-Rebuilt Alpine packages go into the n72 apk repository with an -r bump;
-n72-ui as usual. Device rules apply: slots through the orchestrator
-session, no tar at / or /root, panel off or as found at the end.
+Rebuilt Alpine packages go into the `n72` apk repository (`packages/`).
+Device test hygiene: avoid extracting large tarballs at `/` or `/root` and
+restore panel state at the end of a run.
 
 ## Ranking (perf events, panel on)
 
@@ -71,9 +61,7 @@ rest is idle and kernel). perf itself took up to ~30% during Spore.
 | MP3 music (AMC decode) | <1% | (all under 0.2) |
 | NetSurf page load (headless) | ~3% | libcrypto 1.2, musl 0.9, nsmonkey 0.4 (network bound: 12 s wall, 2.5 s CPU) |
 
-Order for the rebuilds: (1) n72-ui (LVGL), (2) RetroArch frontend,
-(3) the GStreamer/GLib/GObject stack (video and AAC playback overhead),
-(4) touchHLE host incl. its OpenAL Soft. Not worth it: NetSurf (network
-bound), libasound (~1%). Already done: snes9x/fceumm/gambatte, libn72gles.
-Separate from PGO: musl's memset/memcpy are 3-9% wherever frames or
-buffers are copied (RetroArch 8.8%).
+See `BUILD-FLAGS.md` for current measured compiler flags and which non-PGO
+defaults replaced the earlier gcc 15.2 / clang builds (remaining PGO candidates:
+the RetroArch frontend, the GStreamer/GLib/GObject stack, and GCC 16 profiles
+for `n72-ui` / `libn72gles` if needed). musl `memset`/`memcpy` are in assembly (`n72-string`).
