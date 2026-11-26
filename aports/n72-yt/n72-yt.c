@@ -11,6 +11,8 @@
  *   n72-yt video ID [-q 240|360] [-a]
  *                                  details and stream addresses (-a: sound
  *                                  only)
+ *   n72-yt download ID -o DIR [-q 240|360] [-a]
+ *                                  download audio (and video) + thumbs to DIR
  *   n72-yt thumbs W H ID...        thumbnails as raw RGB565, W x H, in
  *                                  $N72_YT_CACHE (default /tmp/n72-yt)
  *
@@ -43,6 +45,7 @@
  */
 #include <ctype.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -50,6 +53,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -742,18 +746,25 @@ static int sz16(int v)
 	return (v + 15) & ~15;
 }
 
-static int cmd_video(const char *id, int q, bool audio_only)
+static bool vid_id_ok(const char *id)
 {
-	cJSON *body, *ans = NULL, *f;
-	cJSON *best_v = NULL, *best_a = NULL;
-	const char *st, *why, *hls;
-	int best_p = 0, best_ab = 0;
-	char views[32], len[16];
-	char *desc;
+	size_t n = id ? strlen(id) : 0;
 
-	for (const char *p = id; *p; p++)
-		if (!isalnum((unsigned char)*p) && *p != '-' && *p != '_')
-			fail("Not a video id");
+	if (n < 6 || n > 15)
+		return false;
+	for (; *id; id++)
+		if (!isalnum((unsigned char)*id) && *id != '-' && *id != '_')
+			return false;
+	return true;
+}
+
+static cJSON *player_fetch(const char *id)
+{
+	cJSON *body, *ans = NULL;
+	const char *st, *why;
+
+	if (!vid_id_ok(id))
+		fail("Not a video id");
 	for (int attempt = 0; attempt < 2; attempt++) {
 		const char *r;
 
@@ -771,7 +782,6 @@ static int cmd_video(const char *id, int q, bool audio_only)
 			break;
 		cJSON_Delete(ans);
 	}
-
 	st = str(ans, "playabilityStatus.status");
 	if (!st || strcmp(st, "OK")) {
 		why = str(ans, "playabilityStatus.reason");
@@ -779,20 +789,18 @@ static int cmd_video(const char *id, int q, bool audio_only)
 			why = str(ans, "playabilityStatus.messages.0");
 		fail("%s", why ? why : st ? st : "This video is not available");
 	}
-	snprintf(views, sizeof(views), "%s", str(ans, "videoDetails.viewCount") ?: "");
-	snprintf(len, sizeof(len), "%s", str(ans, "videoDetails.lengthSeconds") ?: "0");
-	put("I", 5, str(ans, "videoDetails.title"), str(ans, "videoDetails.author"),
-	    views, len, cJSON_IsTrue(get(ans, "videoDetails.isLive")) ? "1" : "0");
-	desc = field(str(ans, "videoDetails.shortDescription"), true);
-	if (strlen(desc) > 1500)
-		strcpy(desc + 1497, "...");
-	printf("D\t%s\n", desc);
-	free(desc);
+	return ans;
+}
 
-	/*
-	 * Video: H.264 that the decoder takes, the largest whose shorter side
-	 * is at most @q. Audio: AAC-LC (140) over HE-AAC (139), by bit rate.
-	 */
+/*
+ * Video: H.264 that the decoder takes, the largest whose shorter side
+ * is at most @q. Audio: AAC-LC (140) over HE-AAC (139), by bit rate.
+ */
+static void pick_streams(cJSON *ans, int q, cJSON **best_v_out, cJSON **best_a_out, int *best_p_out)
+{
+	cJSON *f, *best_v = NULL, *best_a = NULL;
+	int best_p = 0, best_ab = 0;
+
 	cJSON_ArrayForEach(f, get(ans, "streamingData.adaptiveFormats")) {
 		const char *mime = str(f, "mimeType"), *url = str(f, "url");
 		int w = cJSON_GetNumberValue(get(f, "width"));
@@ -819,6 +827,31 @@ static int cmd_video(const char *id, int q, bool audio_only)
 			}
 		}
 	}
+	*best_v_out = best_v;
+	*best_a_out = best_a;
+	if (best_p_out)
+		*best_p_out = best_p;
+}
+
+static int cmd_video(const char *id, int q, bool audio_only)
+{
+	cJSON *ans, *best_v = NULL, *best_a = NULL;
+	const char *hls;
+	char views[32], len[16];
+	char *desc;
+
+	ans = player_fetch(id);
+	snprintf(views, sizeof(views), "%s", str(ans, "videoDetails.viewCount") ?: "");
+	snprintf(len, sizeof(len), "%s", str(ans, "videoDetails.lengthSeconds") ?: "0");
+	put("I", 5, str(ans, "videoDetails.title"), str(ans, "videoDetails.author"),
+	    views, len, cJSON_IsTrue(get(ans, "videoDetails.isLive")) ? "1" : "0");
+	desc = field(str(ans, "videoDetails.shortDescription"), true);
+	if (strlen(desc) > 1500)
+		strcpy(desc + 1497, "...");
+	printf("D\t%s\n", desc);
+	free(desc);
+
+	pick_streams(ans, q, &best_v, &best_a, NULL);
 	hls = str(ans, "streamingData.hlsManifestUrl");
 	if (!best_a || (!audio_only && !best_v)) {
 		if (hls) {	/* live streams: HLS only (needs GStreamer's hls plug-in) */
@@ -1028,6 +1061,292 @@ static int cmd_thumbs(int w, int h, int n, char **ids)
 	return 0;
 }
 
+/* ------------------------------------------------------------ download */
+
+static volatile sig_atomic_t dl_abort;
+
+static void on_dl_sig(int sig)
+{
+	(void)sig;
+	dl_abort = 1;
+}
+
+struct dl_prog {
+	long long base_done;
+	long long total;
+	long long last_ms;
+};
+
+static long long mono_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+static int dl_xfer_cb(void *ud, curl_off_t dlt, curl_off_t dln, curl_off_t ult, curl_off_t uln)
+{
+	struct dl_prog *p = ud;
+	long long now, done, tot;
+	int pct;
+
+	(void)ult;
+	(void)uln;
+	if (dl_abort)
+		return 1;
+	done = p->base_done + (long long)dln;
+	tot = p->total > 0 ? p->total : (p->base_done + (long long)dlt);
+	now = mono_ms();
+	if (now - p->last_ms < 250 && !(dlt > 0 && dln == dlt))
+		return 0;
+	p->last_ms = now;
+	pct = tot > 0 ? (int)(done * 100LL / tot) : 0;
+	if (pct < 0)
+		pct = 0;
+	if (pct > 100)
+		pct = 100;
+	printf("P\t%d\t%lld\t%lld\n", pct, done, tot);
+	fflush(stdout);
+	return 0;
+}
+
+static size_t file_write(char *d, size_t sz, size_t nm, void *ud)
+{
+	return dl_abort ? 0 : fwrite(d, sz, nm, (FILE *)ud);
+}
+
+static bool dl_stream(const char *url, long long cl, const char *part_path,
+		      struct dl_prog *prog, long long *got_out)
+{
+	long long orig_base = prog->base_done;
+	long long resume_off = 0;
+	struct stat st;
+
+	if (cl > 0 && !stat(part_path, &st) && st.st_size > 0 && st.st_size < cl)
+		resume_off = (long long)st.st_size;
+	for (int attempt = 0; attempt < 2; attempt++) {
+		char *full_url = NULL;
+		FILE *fp;
+		CURL *c;
+		CURLcode r;
+		long code = 0;
+
+		if (cl > 0) {
+			size_t ulen = strlen(url) + 64;
+
+			full_url = malloc(ulen);
+			if (!full_url)
+				return false;
+			snprintf(full_url, ulen, "%s&range=%lld-%lld", url, resume_off, cl - 1);
+		}
+		fp = fopen(part_path, resume_off > 0 ? "ab" : "wb");
+		if (!fp) {
+			free(full_url);
+			return false;
+		}
+		setvbuf(fp, NULL, _IOFBF, 65536);
+		prog->base_done = orig_base + resume_off;
+		c = easy(full_url ? full_url : url, VOS_UA, NULL);
+		curl_easy_setopt(c, CURLOPT_TIMEOUT, 0L);
+		curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+		curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 30L);
+		curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, file_write);
+		curl_easy_setopt(c, CURLOPT_WRITEDATA, fp);
+		curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+		curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, dl_xfer_cb);
+		curl_easy_setopt(c, CURLOPT_XFERINFODATA, prog);
+		r = curl_easy_perform(c);
+		curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+		curl_easy_cleanup(c);
+		free(full_url);
+		if (fflush(fp) || fclose(fp)) {
+			if (dl_abort)
+				unlink(part_path);
+			prog->base_done = orig_base;
+			return false;
+		}
+		if (!dl_abort && r == CURLE_OK && (code == 200 || code == 206)) {
+			if (!stat(part_path, &st)) {
+				*got_out = (long long)st.st_size;
+				prog->base_done = orig_base + (long long)st.st_size;
+				return true;
+			}
+			prog->base_done = orig_base;
+			return false;
+		}
+		if (dl_abort) {
+			unlink(part_path);
+			prog->base_done = orig_base;
+			return false;
+		}
+		if (resume_off > 0 && attempt == 0) {
+			unlink(part_path);
+			resume_off = 0;
+			prog->base_done = orig_base;
+			continue;
+		}
+		prog->base_done = orig_base;
+		return false;
+	}
+	return false;
+}
+
+static void dl_thumbs(const char *id, const char *dir)
+{
+	static const int sizes[][2] = { { 112, 63 }, { 288, 162 }, { 217, 122 } };
+	char url[160], path[512];
+	struct buf b = { 0 };
+	long code = 0;
+	CURL *c;
+	CURLcode r;
+
+	snprintf(url, sizeof(url), "https://i.ytimg.com/vi/%s/mqdefault.jpg", id);
+	c = easy(url, MWEB_UA, &b);
+	r = curl_easy_perform(c);
+	curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+	curl_easy_cleanup(c);
+	if (r == CURLE_OK && code == 200 && b.n > 0) {
+		for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+			snprintf(path, sizeof(path), "%s/%dx%d.565", dir, sizes[i][0], sizes[i][1]);
+			thumb_write((unsigned char *)b.p, b.n, sizes[i][0], sizes[i][1], path);
+		}
+	}
+	free(b.p);
+}
+
+static void dl_write_desc(const char *dir, const char *raw)
+{
+	char path[512], tmp[520];
+	size_t n;
+	FILE *fp;
+
+	if (!raw)
+		raw = "";
+	n = strlen(raw);
+	if (n > 4096)
+		n = 4096;
+	snprintf(path, sizeof(path), "%s/desc.txt", dir);
+	snprintf(tmp, sizeof(tmp), "%s.part", path);
+	fp = fopen(tmp, "wb");
+	if (!fp)
+		return;
+	fwrite(raw, 1, n, fp);
+	if (!fclose(fp))
+		rename(tmp, path);
+	else
+		unlink(tmp);
+}
+
+static int cmd_download(const char *id, const char *dir, int q, bool audio_only)
+{
+	struct sigaction sa = { 0 };
+	cJSON *ans, *best_v = NULL, *best_a = NULL;
+	int best_p = 0;
+	long long a_cl = 0, v_cl = 0, got = 0, total_disk = 0;
+	struct dl_prog prog = { 0 };
+	struct statvfs sv;
+	struct stat st;
+	char ap[512], apart[520], vp[512], vpart[520], tp[512];
+	char views[32], len[16], mode[16];
+	const char *a_url, *v_url = NULL, *cl;
+
+	if (!vid_id_ok(id) || !dir || !dir[0])
+		fail("Bad download request");
+	sa.sa_handler = on_dl_sig;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGINT, &sa, NULL);
+	mkdir(dir, 0755);
+
+	ans = player_fetch(id);
+	if (cJSON_IsTrue(get(ans, "videoDetails.isLive"))) {
+		cJSON_Delete(ans);
+		fail("Live streams cannot be downloaded");
+	}
+	pick_streams(ans, q, &best_v, &best_a, &best_p);
+	if (!best_a || (!audio_only && !best_v)) {
+		cJSON_Delete(ans);
+		fail("No stream this iPod can play");
+	}
+	snprintf(views, sizeof(views), "%s", str(ans, "videoDetails.viewCount") ?: "");
+	snprintf(len, sizeof(len), "%s", str(ans, "videoDetails.lengthSeconds") ?: "0");
+	put("I", 5, str(ans, "videoDetails.title"), str(ans, "videoDetails.author"),
+	    views, len, "0");
+	fflush(stdout);
+	dl_write_desc(dir, str(ans, "videoDetails.shortDescription"));
+
+	a_url = str(best_a, "url");
+	cl = str(best_a, "contentLength");
+	if (cl)
+		a_cl = atoll(cl);
+	if (!audio_only) {
+		v_url = str(best_v, "url");
+		cl = str(best_v, "contentLength");
+		if (cl)
+			v_cl = atoll(cl);
+	}
+	if (!statvfs(dir, &sv) && a_cl + v_cl > 0) {
+		unsigned long long avail = (unsigned long long)sv.f_bavail * sv.f_frsize;
+		unsigned long long need = (unsigned long long)(a_cl + v_cl) + 32ULL * 1024 * 1024;
+
+		if (avail < need) {
+			cJSON_Delete(ans);
+			fail("Not enough free space (%llu MB free)", avail / (1024ULL * 1024));
+		}
+	}
+
+	prog.total = a_cl + v_cl;
+	snprintf(ap, sizeof(ap), "%s/audio.m4a", dir);
+	snprintf(apart, sizeof(apart), "%s.part", ap);
+	snprintf(vp, sizeof(vp), "%s/video.mp4", dir);
+	snprintf(vpart, sizeof(vpart), "%s.part", vp);
+
+	if (!dl_stream(a_url, a_cl, apart, &prog, &got) ||
+	    (!audio_only && !dl_stream(v_url, v_cl, vpart, &prog, &got))) {
+		unlink(apart);
+		unlink(vpart);
+		cJSON_Delete(ans);
+		fail(dl_abort ? "Download canceled" : "Download failed");
+	}
+	if (dl_abort) {
+		unlink(apart);
+		unlink(vpart);
+		cJSON_Delete(ans);
+		fail("Download canceled");
+	}
+	dl_thumbs(id, dir);
+	if (rename(apart, ap) || (!audio_only && rename(vpart, vp))) {
+		unlink(apart);
+		unlink(vpart);
+		cJSON_Delete(ans);
+		fail("Could not save downloaded file");
+	}
+	if (!stat(ap, &st))
+		total_disk += (long long)st.st_size;
+	if (!audio_only && !stat(vp, &st))
+		total_disk += (long long)st.st_size;
+	{
+		static const char *const extra[] = {
+			"desc.txt", "112x63.565", "288x162.565", "217x122.565"
+		};
+
+		for (size_t i = 0; i < sizeof(extra) / sizeof(extra[0]); i++) {
+			snprintf(tp, sizeof(tp), "%s/%s", dir, extra[i]);
+			if (!stat(tp, &st))
+				total_disk += (long long)st.st_size;
+		}
+	}
+	if (audio_only)
+		snprintf(mode, sizeof(mode), "audio");
+	else
+		snprintf(mode, sizeof(mode), "%dp", best_p > 0 ? best_p : q);
+	printf("O\t%s\t%s\t%lld\n", id, mode, total_disk);
+	fflush(stdout);
+	cJSON_Delete(ans);
+	return 0;
+}
+
 /* ------------------------------------------------------------ main */
 
 static int usage(void)
@@ -1036,6 +1355,7 @@ static int usage(void)
 		"usage: n72-yt search QUERY\n"
 		"       n72-yt more TOKEN\n"
 		"       n72-yt video ID [-q 240|360] [-a]\n"
+		"       n72-yt download ID -o DIR [-q 240|360] [-a]\n"
 		"       n72-yt thumbs W H ID...\n");
 	return 2;
 }
@@ -1074,6 +1394,27 @@ int main(int argc, char **argv)
 		if (q < 144)
 			q = 144;
 		r = cmd_video(argv[2], q, a);
+	} else if (!strcmp(argv[1], "download")) {
+		int q = 360, opt;
+		bool a = false;
+		const char *dir = NULL;
+
+		optind = 3;
+		while ((opt = getopt(argc, argv, "q:ao:")) != -1) {
+			if (opt == 'q')
+				q = atoi(optarg);
+			else if (opt == 'a')
+				a = true;
+			else if (opt == 'o')
+				dir = optarg;
+			else
+				return usage();
+		}
+		if (!dir || !*dir)
+			return usage();
+		if (q < 144)
+			q = 144;
+		r = cmd_download(argv[2], dir, q, a);
 	} else if (!strcmp(argv[1], "thumbs") && argc >= 5) {
 		r = cmd_thumbs(atoi(argv[2]), atoi(argv[3]), argc - 4, argv + 4);
 	} else {
