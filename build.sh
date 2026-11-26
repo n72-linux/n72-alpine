@@ -399,11 +399,17 @@ ttySAC0::respawn:/bin/sh
 
 	# services
 	rc_add sysinit devfs dmesg mdev
-	rc_add boot bootmisc hostname hwclock sysctl syslog seedrng localmount loopback n72-zram
+	rc_add boot bootmisc hostname hwclock sysctl syslog seedrng localmount loopback n72-zram watchdog
 	rc_add default n72-usbnet dropbear n72-wifi chronyd dbus bluetooth bluealsa n72-audio-route n72-ui
 	in_world n72-debug && rc_add default n72-clock n72-telnet
 	rc_add shutdown killprocs savecache mount-ro
 	sed -i 's/^#\?clock=.*/clock="UTC"/' "$R/etc/conf.d/hwclock"
+	# Hardware watchdog (s5l8720_wdt): 30 s userspace timeout, ping every 10 s.
+	# The kernel driver handles the 0.5 s hardware heartbeat and stops across sleep.
+	cat > "$R/etc/conf.d/watchdog" <<-'EOF'
+	WATCHDOG_OPTS="-t 10 -T 30"
+	WATCHDOG_DEV="/dev/watchdog"
+	EOF
 	# the system log in RAM (/tmp), not on the flash; a logread ring (-C)
 	# would need SysV IPC, which the kernel does not have
 	echo 'SYSLOGD_OPTS="-t -O /tmp/messages -s 256 -b 1"' > "$R/etc/conf.d/syslog"
