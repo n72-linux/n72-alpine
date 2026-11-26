@@ -163,6 +163,14 @@ static bool drm_open(void)
 		}
 		if (pr)
 			drmModeFreePlaneResources(pr);
+		if (plane_id != 0) {
+			FILE *f = fopen("/sys/devices/platform/display-subsystem/bg_color", "w");
+
+			if (f) {
+				fputs("0x000000\n", f);
+				fclose(f);
+			}
+		}
 		return plane_id != 0;
 	}
 	fprintf(stderr, "n72-player: no n72-clcd video plane\n");
