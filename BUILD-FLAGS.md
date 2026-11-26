@@ -49,27 +49,28 @@ other. touchHLE is rustc (opt-level) plus the cross gcc for OpenAL Soft
 (clang before; `N72_CC=clang` for its profiled variants).
 
 **Stack protector.** The cross gcc has Alpine's defaults, among them
-`-fstack-protector-strong`; Homebrew clang has not. So the gcc builds of
-what clang built before now carry stack checks that the installed builds
-do not: 522 guarded functions in n72-ui (46 before, all in musl's own
-objects), 78 in libn72gles (0 before). The cores were already built that
-way by Alpine's gcc. Whether `-fno-stack-protector` belongs in the hot
-builds' flags is part of their A/B; nothing was changed for it.
+`-fstack-protector-strong`; Homebrew clang has not. Keeping SSP on the
+compute-heavy cores (`gpsp`, `snes9x2002`) measured equal or faster than
+`-fno-stack-protector`, while disabling it on leaf-heavy `libn72gles`
+(-17.0% sprites) and `n72-ui` (-7.4% row text) recovered significant frame time.
 
 ## Where each build stands
 
 | build | flags | status |
 |---|---|---|
-| n72-ui | -O2 + LTO + PGO (clang) | exception, measured: LTO text 11-19 % faster, PGO ~5 %; -O3 + PGO only canvas text faster, 45 KB bigger (pgo/README) |
-| libn72gles | -O2 + PGO (clang) | exception, measured: -O3 + LTO + PGO 26.65 vs 26.3 ms a frame, -O3 alone slows uploads 70-80 % (pgo/README) |
-| snes9x2002 | -O3 + LTO + PGO (gcc) | exception, measured fastest (n72-retro README) |
-| fceumm, snes9x2005 | -O3 + PGO (gcc) | exception, measured: with LTO 12 % slower |
-| gambatte, gpsp, picodrive, pcsx_rearmed, mame2003_plus | -O2 (gcc) | norm |
-| QuickNES | -O2 (gcc) | norm (extra NES core, not hot yet) |
-| RetroArch frontend | -O2 (clang) | norm; next on the PGO list (12.7 % of SNES play) |
-| n72-browser, n72-string, n72-tools, n72-player | -O2 (clang) | norm |
+| n72-ui | -O3 + LTO + `-fno-stack-protector` (gcc 16) | exception, measured (non-PGO): -11.4% row text, -7.3% canvas text vs -O2 + LTO |
+| libn72gles | -O2 + `-fno-stack-protector` (gcc 16) | exception, measured (non-PGO): -17.0% short sprites, -14.6% fixed sprites vs -O2; -O3/LTO thrash 16 KiB I-cache |
+| gpsp | -O3 + LTO (gcc 16) | exception, measured (non-PGO): -15.1% frame CPU (`7.73 -> 6.56 ms`) |
+| snes9x2002 | -O3 + LTO (gcc 16) | exception, measured (non-PGO, SNES default): -4.0% frame CPU (`7.56 -> 7.25 ms`); snes9x2005 dropped from defaults |
+| quicknes | -O3 + LTO (gcc 16) | exception, measured (non-PGO, NES default): -1.1% frame CPU, -15% size; fceumm dropped from defaults |
+| gambatte | -O3 (gcc 16) | exception, measured (non-PGO): -1.7% frame CPU (`3.90 -> 3.84 ms`); LTO slower |
+| pcsx_rearmed | -O2 explicit `CFLAGS_OPT=-O2` (gcc 16) | norm: ari64 dynarec dominates; `CFLAGS_OPT=-O2` prevents upstream `-Ofast` override |
+| picodrive, mame2003_plus | -O2 (gcc 16) | norm |
+| RetroArch frontend | -Os + LTO (gcc 16) | exception, measured (non-PGO): ties `gl1` speed (`~60.3 fps`), -9.0% `.text` (`-976 KiB`) |
+| n72-browser, n72-string, n72-tools, n72-player | -O2 (gcc) | norm |
 | musl (aport) | -O2 | norm; memset/memcpy are assembly |
-| touchHLE | -O2 (Rust opt-level 2 in n72/env.sh; OpenAL Soft follows it) | norm: -O3 measured no faster on Spore or altest, PGO/LTO builds neither (n72/pgo/README) |
+| touchHLE | -O2 + `lto="fat"`, `cgu=1` (rustc 1.99 + clang 23) | exception, measured: -36.2% binary size (`8.56 -> 5.45 MB`), ~10% GoF main-thread CPU; OpenAL Soft follows `-flto` |
+| linux-s5l87xx | -Os + SSP (`CONFIG_CC_OPTIMIZE_FOR_SIZE=y`) | norm: keeps +2.0 MiB RAM (`MemTotal 115.7 vs 113.6 MB`); -O2 speeds kernel IPC 25-36% but <1.5% userspace impact |
 | bluez-alsa (aport) | Alpine's CFLAGS + -flto=auto | **off the norm**, inherited from Alpine's APKBUILD; under 1 % of CPU, so it stays until it is rebuilt for another reason |
 | stock Alpine packages (GStreamer, GLib, alsa-lib, ...) | Alpine's own | outside the rule unless they rank hot; rebuilding them is an aport like the others |
 
