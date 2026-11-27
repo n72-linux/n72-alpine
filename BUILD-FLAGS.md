@@ -67,7 +67,7 @@ compute-heavy cores (`gpsp`, `snes9x2002`) measured equal or faster than
 | pcsx_rearmed | -O2 explicit `CFLAGS_OPT=-O2` (gcc 16) | norm: ari64 dynarec dominates; `CFLAGS_OPT=-O2` prevents upstream `-Ofast` override |
 | picodrive, mame2003_plus | -O2 (gcc 16) | norm |
 | RetroArch frontend | -Os + LTO (gcc 16) | exception, measured (non-PGO): ties `gl1` speed (`~60.3 fps`), -9.0% `.text` (`-976 KiB`) |
-| n72-browser, n72-string, n72-tools, n72-player | -O2 (gcc) | norm |
+| n72-browser, n72-string, n72-tools, n72-player, umtprd | -O2 (gcc) | norm |
 | musl (aport) | -O2 | norm; memset/memcpy are assembly |
 | touchHLE | -O2 + `lto="fat"`, `cgu=1` (rustc 1.99 + clang 23) | exception, measured: -36.2% binary size (`8.56 -> 5.45 MB`), ~10% GoF main-thread CPU; OpenAL Soft follows `-flto` |
 | linux | -Os + SSP (`CONFIG_CC_OPTIMIZE_FOR_SIZE=y`) | norm: keeps +2.0 MiB RAM (`MemTotal 115.7 vs 113.6 MB`); -O2 speeds kernel IPC 25-36% but <1.5% userspace impact |

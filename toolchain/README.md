@@ -54,7 +54,7 @@ Nothing has to be installed on the iPod for a gcc 16 build to run.
 | FIT image | `bash n72-alpine/build.sh itb` (kernel of `build/linux`, the existing initramfs) | |
 | n72-gles | `make -C n72-gles` | gcc |
 | n72-ui | `sh n72-ui/build.sh` | gcc |
-| device tools, n72-player, gst-amc | `bash n72-alpine/build.sh programs` | gcc |
+| device tools, n72-player, gst-amc, umtprd | `bash n72-alpine/build.sh programs` | gcc |
 | RetroArch and the cores | `sh n72-retro/build.sh [STEP...]` | gcc |
 | NetSurf + our front end | `sh n72-browser/build.sh` | gcc |
 | touchHLE | `. touchHLE/n72/env.sh && cargo build ...` | rustc (LLVM) + clang 23 (`N72_CC=clang` default; `N72_CC=gcc` optional) |
