@@ -65,7 +65,7 @@ int main(int argc, char **argv)
 	unsigned arate = rates[(aac[2] >> 2) & 15], ach = (aac[2] & 1) << 2 | aac[3] >> 6;
 	for (long i = 0; i + 7 <= alen && np < 65536; ) {
 		unsigned fl = (aac[i + 3] & 3) << 11 | aac[i + 4] << 3 | aac[i + 5] >> 5, hl = (aac[i + 1] & 1) ? 7 : 9;
-		if (aac[i] != 0xff || fl <= hl || i + fl > alen) break;
+		if (aac[i] != 0xff || fl <= hl || (size_t)i + fl > (size_t)alen) break;
 		off[np] = i + hl; sz[np] = fl - hl; np++; i += fl;
 	}
 	/* WAV */

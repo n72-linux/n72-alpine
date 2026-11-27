@@ -154,7 +154,7 @@ int main(int argc, char **argv)
 	struct v4l2_format fs = { .type = V4L2_BUF_TYPE_VIDEO_OUTPUT }, fd_ = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE };
 	struct v4l2_requestbuffers rb;
 	struct v4l2_buffer buf;
-	uint8_t *sp, *dp;
+	uint8_t *sp = MAP_FAILED, *dp = MAP_FAILED;
 	struct timespec t0, t1;
 	int fd, opt, type, worst = 0;
 

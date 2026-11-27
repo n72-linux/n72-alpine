@@ -953,15 +953,18 @@ static char route_addr[32];		/* the Bluetooth device in use, "" built-in */
 static void route_read(char *addr, size_t n)
 {
 	char line[128];
-	FILE *f = fopen("/run/n72-audio", "r");
+	FILE *f;
 
+	if (!n)
+		return;
 	addr[0] = 0;
+	f = fopen("/run/n72-audio", "r");
 	if (!f)
 		return;
 	while (fgets(line, sizeof(line), f))
 		if (!strncmp(line, "addr=", 5)) {
-			snprintf(addr, n, "%s", line + 5);
-			addr[strcspn(addr, "\n")] = 0;
+			line[strcspn(line, "\r\n")] = 0;
+			snprintf(addr, n, "%.*s", (int)(n - 1), line + 5);
 		}
 	fclose(f);
 }
@@ -1270,8 +1273,7 @@ int main(int argc, char **argv)
 
 	/* below the launcher: its touch response and animations come first
 	 * (decoding is the hardware's; 200 ms of sound is buffered) */
-	if (setpriority(PRIO_PROCESS, 0, 5))
-		;
+	if (setpriority(PRIO_PROCESS, 0, 5)) {}
 	gst_init(&argc, &argv);
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--audio") && i + 1 < argc)

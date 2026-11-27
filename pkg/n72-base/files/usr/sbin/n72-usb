@@ -86,7 +86,7 @@ teardown() {
 }
 
 setup_net() {
-	local udc i=0
+	local udc i=0 up=0
 	ensure_configfs || return 1
 	udc=$(wait_udc) || { log_kmsg "no UDC found"; return 1; }
 	teardown
@@ -112,12 +112,20 @@ setup_net() {
 
 	while [ "$i" -lt 50 ]; do
 		if ip link show usb0 >/dev/null 2>&1; then
-			ip addr replace "$USBNET_ADDR"/24 dev usb0 2>/dev/null &&
-				ip link set usb0 up 2>/dev/null && break
+			if ip addr replace "$USBNET_ADDR"/24 dev usb0 2>/dev/null &&
+			   ip link set usb0 up 2>/dev/null; then
+				up=1
+				break
+			fi
 		fi
 		i=$((i + 1))
 		sleep 0.1
 	done
+
+	if [ "$up" != 1 ]; then
+		log_kmsg "usb0 interface timed out"
+		return 1
+	fi
 
 	write_state net
 	log_kmsg "usb0 up at $USBNET_ADDR (host: 192.168.7.1)"
@@ -128,7 +136,7 @@ setup_mtp() {
 	if [ ! -x /usr/sbin/umtprd ]; then
 		log_kmsg "umtprd missing, falling back to net"
 		setup_net
-		return $?
+		return 1
 	fi
 	ensure_configfs || return 1
 	udc=$(wait_udc) || { log_kmsg "no UDC found"; return 1; }
