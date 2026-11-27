@@ -125,7 +125,26 @@ build_programs() {
 		$(PKG_CONFIG_SYSROOT_DIR=$SYSROOT PKG_CONFIG_LIBDIR=$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig \
 		  pkg-config --cflags --libs gstreamer-1.0 gstreamer-base-1.0 gstreamer-audio-1.0 fdk-aac libmpg123)
 	${CROSS}strip "$OUT/gst-amc/libgstamc.so"
-	ls "$TOOLS_OUT"
+	# umtprd: uMTP-Responder (FunctionFS MTP daemon, packaged in n72-base)
+	say "umtprd"
+	local umtp_ver=1.8.1
+	local umtp_tgz="$OUT/src/umtprd-$umtp_ver.tar.gz"
+	local umtp_sha="6f57f61a1993059bcdd5f598d8c2a3888991497ef42ba3594947f00bd7746b1f"
+	mkdir -p "$OUT/src" "$OUT/umtprd"
+	if [ ! -f "$umtp_tgz" ]; then
+		curl -fsSL -o "$umtp_tgz.tmp" \
+			"https://github.com/viveris/uMTP-Responder/archive/refs/tags/umtprd-$umtp_ver.tar.gz"
+		mv "$umtp_tgz.tmp" "$umtp_tgz"
+	fi
+	printf '%s  %s\n' "$umtp_sha" "$umtp_tgz" | shasum -a 256 -c >/dev/null
+	rm -rf "$T/umtprd"; mkdir -p "$T/umtprd"
+	tar -xzf "$umtp_tgz" -C "$T/umtprd" --strip-components=1
+	make -C "$T/umtprd" -j"$J" CC="$CC" \
+		CFLAGS="-O2 -Wall -DUSE_SYSLOG -I./inc -idirafter $KHDR" \
+		LDFLAGS="-lpthread -lrt" >/dev/null
+	install -m 0755 "$T/umtprd/umtprd" "$OUT/umtprd/umtprd"
+	${CROSS}strip "$OUT/umtprd/umtprd"
+	ls "$TOOLS_OUT" "$OUT/umtprd"
 }
 
 # GStreamer's headers in the cross sysroot: Alpine's gstreamer-dev and our
@@ -151,6 +170,12 @@ stage_pkg() {	# stage_pkg NAME: fill $STAGE/NAME with the package's files
 	rm -rf "$d"; mkdir -p "$d"
 	[ -d "$A/pkg/$n/files" ] && cp -a "$A/pkg/$n/files/." "$d/"
 	case "$n" in
+	n72-base)
+		if [ -x "$OUT/umtprd/umtprd" ]; then
+			install -Dm 0755 "$OUT/umtprd/umtprd" "$d/usr/sbin/umtprd"
+		elif [ "${N72_ALLOW_NO_UMTPRD:-0}" != 1 ]; then
+			echo "no umtprd in $OUT/umtprd: bash n72-alpine/build.sh programs (on the Mac)"; exit 1
+		fi ;;
 	n72-gles)
 		# staged by the programs step on the Mac
 		[ -f "$GLES_STAGE/usr/lib/libn72gles.so.1" ] ||
@@ -223,6 +248,7 @@ mkpkg() {	# mkpkg NAME DESCRIPTION [extra -I fields...]
 	local n="$1" desc="$2" lic; shift 2
 	# what each package holds (the repos' LICENSE and NOTICE files)
 	case $n in
+	n72-base) lic="MIT AND GPL-3.0-or-later" ;;		# umtprd is GPL-3.0-or-later
 	n72-browser) lic="GPL-2.0-only" ;;			# NetSurf and its front end
 	n72-retro) lic="GPL-3.0-or-later AND GPL-2.0-only AND CC-BY-4.0" ;;
 	n72-firmware) lic="custom" ;;				# Apple's and Broadcom's, local only
@@ -259,7 +285,7 @@ mkindex() {
 
 mkpkg_one() {
 	local n="$1"
-	local base_deps="openrc iproute2-minimal wpa_supplicant wpa_supplicant-openrc iw alsa-utils"
+	local base_deps="openrc iproute2-minimal wpa_supplicant wpa_supplicant-openrc iw alsa-utils so:libc.musl-armhf.so.1"
 	[ "$N72_FIRMWARE_MODE" = local ] && base_deps="$base_deps n72-firmware"
 	rm -f "$REPO/$ARCH/$n"-[0-9]*.apk
 	case "$n" in
@@ -286,7 +312,7 @@ mkpkg_one() {
 	n72-firmware)
 		mkpkg n72-firmware "Firmware for the iPod touch 2G (extracted on device; local only)" ;;
 	n72-base)
-		mkpkg n72-base "iPod touch 2G: services (USB networking, Wi-Fi, zram)" \
+		mkpkg n72-base "iPod touch 2G: services (USB networking/MTP, Wi-Fi, zram)" \
 			-I "depends:$base_deps" ;;
 	n72-debug)
 		mkpkg n72-debug "iPod touch 2G bring-up: decoder, display, touch and AMC tests, GL demos, kexec, USB clock, rescue telnet" \

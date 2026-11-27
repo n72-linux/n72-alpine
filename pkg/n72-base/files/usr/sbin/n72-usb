@@ -1,0 +1,255 @@
+#!/bin/sh
+# Switchable USB gadget manager for N72: CDC ECM networking (net) or MTP (mtp).
+set -u
+
+G=/sys/kernel/config/usb_gadget/n72
+MODE_FILE=/var/lib/n72/usb-mode
+STATE_FILE=/run/n72-usb
+PID_FILE=/run/umtprd.pid
+LOCK_DIR=/run/n72-usb.lock
+USBNET_ADDR=${usbnet_addr:-192.168.7.2}
+
+log_kmsg() {
+	[ -w /dev/kmsg ] && printf 'n72-usb: %s\n' "$1" > /dev/kmsg 2>/dev/null || true
+}
+
+acquire_lock() {
+	local i=0
+	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+		if [ -f "$LOCK_DIR/pid" ]; then
+			local old
+			old=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+			if [ -n "$old" ] && ! kill -0 "$old" 2>/dev/null; then
+				rm -rf "$LOCK_DIR"
+				continue
+			fi
+		fi
+		i=$((i + 1))
+		[ "$i" -ge 100 ] && return 1
+		sleep 0.1
+	done
+	printf '%s\n' "$$" > "$LOCK_DIR/pid"
+	trap 'rm -rf "$LOCK_DIR"' EXIT INT TERM
+}
+
+ensure_configfs() {
+	mountpoint -q /sys/kernel/config 2>/dev/null || mount -t configfs none /sys/kernel/config
+}
+
+wait_udc() {
+	local i=0 u=""
+	while [ "$i" -lt 75 ]; do
+		for u in /sys/class/udc/*; do
+			[ -e "$u" ] && { basename "$u"; return 0; }
+		done
+		i=$((i + 1))
+		sleep 0.2
+	done
+	return 1
+}
+
+write_state() {
+	mkdir -p /run
+	printf '%s\n' "$1" > "$STATE_FILE.new" && mv "$STATE_FILE.new" "$STATE_FILE"
+}
+
+stop_umtprd() {
+	local pid="" i=0
+	if [ -f "$PID_FILE" ]; then
+		pid=$(cat "$PID_FILE" 2>/dev/null || true)
+		if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+			kill "$pid" 2>/dev/null || true
+			while [ "$i" -lt 30 ] && kill -0 "$pid" 2>/dev/null; do
+				i=$((i + 1))
+				sleep 0.1
+			done
+			kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+		fi
+		rm -f "$PID_FILE"
+	fi
+	pkill -x umtprd 2>/dev/null || true
+}
+
+teardown() {
+	if [ -w "$G/UDC" ]; then
+		printf '' > "$G/UDC" 2>/dev/null || true
+	fi
+	ip link set usb0 down 2>/dev/null || true
+	stop_umtprd
+	if mountpoint -q /dev/ffs-mtp 2>/dev/null; then
+		umount /dev/ffs-mtp 2>/dev/null || { sleep 0.2; umount -l /dev/ffs-mtp 2>/dev/null || true; }
+	fi
+	rm -f "$G/os_desc/c.1" "$G/configs/c.1/ecm.usb0" "$G/configs/c.1/ffs.mtp"
+	rmdir "$G/configs/c.1/strings/0x409" "$G/configs/c.1" \
+		"$G/functions/ecm.usb0" "$G/functions/ffs.mtp" \
+		"$G/strings/0x409" "$G" 2>/dev/null || true
+}
+
+setup_net() {
+	local udc i=0
+	ensure_configfs || return 1
+	udc=$(wait_udc) || { log_kmsg "no UDC found"; return 1; }
+	teardown
+
+	mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409" "$G/functions/ecm.usb0" || return 1
+	printf '0x0525\n' > "$G/idVendor"
+	printf '0xa4a1\n' > "$G/idProduct"
+	printf '0x0200\n' > "$G/bcdUSB"
+	printf '0x02\n' > "$G/bDeviceClass"
+	printf '0x00\n' > "$G/bDeviceSubClass"
+	printf '0x00\n' > "$G/bDeviceProtocol"
+
+	printf 'Apple\n' > "$G/strings/0x409/manufacturer"
+	printf 'iPod touch 2G (N72)\n' > "$G/strings/0x409/product"
+	printf 'n72-0001\n' > "$G/strings/0x409/serialnumber"
+	printf 'CDC Ethernet\n' > "$G/configs/c.1/strings/0x409/configuration"
+	printf '500\n' > "$G/configs/c.1/MaxPower"
+
+	printf '02:72:00:00:00:01\n' > "$G/functions/ecm.usb0/host_addr"
+	printf '02:72:00:00:00:02\n' > "$G/functions/ecm.usb0/dev_addr"
+	ln -s "$G/functions/ecm.usb0" "$G/configs/c.1/" || return 1
+	printf '%s\n' "$udc" > "$G/UDC" || return 1
+
+	while [ "$i" -lt 50 ]; do
+		if ip link show usb0 >/dev/null 2>&1; then
+			ip addr replace "$USBNET_ADDR"/24 dev usb0 2>/dev/null &&
+				ip link set usb0 up 2>/dev/null && break
+		fi
+		i=$((i + 1))
+		sleep 0.1
+	done
+
+	write_state net
+	log_kmsg "usb0 up at $USBNET_ADDR (host: 192.168.7.1)"
+}
+
+setup_mtp() {
+	local udc pid i=0
+	if [ ! -x /usr/sbin/umtprd ]; then
+		log_kmsg "umtprd missing, falling back to net"
+		setup_net
+		return $?
+	fi
+	ensure_configfs || return 1
+	udc=$(wait_udc) || { log_kmsg "no UDC found"; return 1; }
+	teardown
+
+	mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409" "$G/functions/ffs.mtp" || return 1
+	printf '0x1d6b\n' > "$G/idVendor"
+	printf '0x0100\n' > "$G/idProduct"
+	printf '0x0200\n' > "$G/bcdUSB"
+	printf '0x00\n' > "$G/bDeviceClass"
+	printf '0x00\n' > "$G/bDeviceSubClass"
+	printf '0x00\n' > "$G/bDeviceProtocol"
+
+	printf 'Apple\n' > "$G/strings/0x409/manufacturer"
+	printf 'iPod touch 2G (N72)\n' > "$G/strings/0x409/product"
+	printf 'n72-0001\n' > "$G/strings/0x409/serialnumber"
+	printf 'MTP\n' > "$G/configs/c.1/strings/0x409/configuration"
+	printf '500\n' > "$G/configs/c.1/MaxPower"
+
+	ln -s "$G/functions/ffs.mtp" "$G/configs/c.1/" || return 1
+
+	mkdir -p /dev/ffs-mtp
+	mount -t functionfs mtp /dev/ffs-mtp || {
+		log_kmsg "functionfs mount failed, falling back to net"
+		setup_net
+		return 1
+	}
+
+	/usr/sbin/umtprd </dev/null >/dev/null 2>&1 &
+	pid=$!
+	printf '%s\n' "$pid" > "$PID_FILE"
+
+	while [ "$i" -lt 50 ]; do
+		if ! kill -0 "$pid" 2>/dev/null; then
+			log_kmsg "umtprd exited during init, falling back to net"
+			setup_net
+			return 1
+		fi
+		if [ -e /dev/ffs-mtp/ep1 ] && [ -e /dev/ffs-mtp/ep2 ] && [ -e /dev/ffs-mtp/ep3 ]; then
+			break
+		fi
+		i=$((i + 1))
+		sleep 0.1
+	done
+
+	if [ ! -e /dev/ffs-mtp/ep1 ] || [ ! -e /dev/ffs-mtp/ep2 ] || [ ! -e /dev/ffs-mtp/ep3 ]; then
+		log_kmsg "umtprd endpoints timed out, falling back to net"
+		setup_net
+		return 1
+	fi
+
+	printf '%s\n' "$udc" > "$G/UDC" || {
+		log_kmsg "UDC bind failed in mtp mode, falling back to net"
+		setup_net
+		return 1
+	}
+
+	write_state mtp
+	log_kmsg "MTP active (exposing /)"
+}
+
+read_persisted_mode() {
+	local m=net
+	if [ -r "$MODE_FILE" ]; then
+		read -r m < "$MODE_FILE" || m=net
+	fi
+	case "$m" in
+	net|mtp) printf '%s\n' "$m" ;;
+	*) printf 'net\n' ;;
+	esac
+}
+
+case "${1:-status}" in
+start)
+	acquire_lock || exit 1
+	if [ "$(read_persisted_mode)" = mtp ]; then
+		setup_mtp
+	else
+		setup_net
+	fi
+	;;
+stop)
+	acquire_lock || exit 1
+	teardown
+	rm -f "$STATE_FILE"
+	;;
+set|mode)
+	m=${2:-}
+	case "$m" in
+	net|mtp) ;;
+	*) echo "usage: $0 set <net|mtp>" >&2; exit 1 ;;
+	esac
+	acquire_lock || exit 1
+	mkdir -p /var/lib/n72
+	if [ -r "$STATE_FILE" ] && [ "$(cat "$STATE_FILE" 2>/dev/null)" = "$m" ] && [ -s "$G/UDC" ]; then
+		printf '%s\n' "$m" > "$MODE_FILE.new" && mv "$MODE_FILE.new" "$MODE_FILE"
+		exit 0
+	fi
+	rc=0
+	if [ "$m" = mtp ]; then
+		setup_mtp || rc=$?
+	else
+		setup_net || rc=$?
+	fi
+	if [ -r "$STATE_FILE" ]; then
+		active=$(cat "$STATE_FILE" 2>/dev/null || true)
+		case "$active" in
+		net|mtp) printf '%s\n' "$active" > "$MODE_FILE.new" && mv "$MODE_FILE.new" "$MODE_FILE" ;;
+		esac
+	fi
+	exit "$rc"
+	;;
+status)
+	if [ -r "$STATE_FILE" ]; then
+		cat "$STATE_FILE"
+	else
+		read_persisted_mode
+	fi
+	;;
+*)
+	echo "usage: $0 {start|stop|set <net|mtp>|status}" >&2
+	exit 1
+	;;
+esac

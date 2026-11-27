@@ -1,8 +1,8 @@
 #!/sbin/openrc-run
-# USB gadget networking: usb0 at 192.168.7.2 (host 192.168.7.1). The
-# gadget can appear late during async probe, so configure it in the
-# background rather than holding up boot.
-description="USB networking (usb0, 192.168.7.2)"
+# USB gadget: CDC ECM networking (usb0, 192.168.7.2) or MTP, managed by n72-usb.
+# The gadget can appear late during async probe, so start in the background
+# rather than holding up boot.
+description="USB gadget (networking / MTP)"
 
 : ${usbnet_addr:=192.168.7.2}
 
@@ -13,18 +13,13 @@ depend() {
 }
 
 start() {
-	ebegin "Starting USB networking"
-	(
-		while ! ip addr replace "$usbnet_addr"/24 dev usb0 2>/dev/null || ! ip link set usb0 up 2>/dev/null; do
-			sleep 1
-		done
-		echo "usb0 up at $usbnet_addr (host: 192.168.7.1)" > /dev/kmsg
-	) </dev/null >/dev/null 2>&1 &
+	ebegin "Starting USB gadget"
+	usbnet_addr="$usbnet_addr" /usr/sbin/n72-usb start </dev/null >/dev/null 2>&1 &
 	eend 0
 }
 
 stop() {
-	ebegin "Stopping USB networking"
-	ip link set usb0 down 2>/dev/null || true
-	eend 0
+	ebegin "Stopping USB gadget"
+	/usr/sbin/n72-usb stop
+	eend $?
 }

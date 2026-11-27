@@ -35,7 +35,7 @@ jobs:
       - name: Build firmware-free n72-base APK & initramfs-base
         run: |
           docker run --rm --privileged n72-alpine n72-binfmt
-          docker run --rm -v "$PWD:/work" -e N72_FIRMWARE_MODE=none n72-alpine bash -c '
+          docker run --rm -v "$PWD:/work" -e N72_FIRMWARE_MODE=none -e N72_ALLOW_NO_UMTPRD=1 n72-alpine bash -c '
             bash n72-alpine/build.sh package n72-base &&
             bash n72-alpine/build.sh initramfs &&
             if gzip -dc /work/build/alpine/initramfs-base.cpio.gz | cpio -t 2>/dev/null | grep -qE "^lib/firmware|dropbear_ed25519_host_key|authorized_keys"; then
