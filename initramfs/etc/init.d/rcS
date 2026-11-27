@@ -8,6 +8,32 @@ mount -t devpts devpts /dev/pts
 mount -t tmpfs tmpfs /run
 echo "iPod touch (2nd generation) (N72) - Linux $(uname -r) - rescue system (RAM)" | tee /dev/tty1
 (
+	mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config 2>/dev/null
+	G=/sys/kernel/config/usb_gadget/n72
+	UDC=""
+	i=0
+	while [ "$i" -lt 50 ] && [ -z "$UDC" ]; do
+		for u in /sys/class/udc/*; do
+			[ -e "$u" ] && { UDC=$(basename "$u"); break; }
+		done
+		[ -z "$UDC" ] && { i=$((i + 1)); sleep 0.2; }
+	done
+	if [ -n "$UDC" ] && [ ! -d "$G" ]; then
+		mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409" "$G/functions/ecm.usb0"
+		echo 0x0525 > "$G/idVendor"
+		echo 0xa4a1 > "$G/idProduct"
+		echo 0x0200 > "$G/bcdUSB"
+		echo 0x02 > "$G/bDeviceClass"
+		echo Apple > "$G/strings/0x409/manufacturer"
+		echo "iPod touch 2G (N72)" > "$G/strings/0x409/product"
+		echo n72-0001 > "$G/strings/0x409/serialnumber"
+		echo "CDC Ethernet" > "$G/configs/c.1/strings/0x409/configuration"
+		echo 500 > "$G/configs/c.1/MaxPower"
+		echo 02:72:00:00:00:01 > "$G/functions/ecm.usb0/host_addr"
+		echo 02:72:00:00:00:02 > "$G/functions/ecm.usb0/dev_addr"
+		ln -s "$G/functions/ecm.usb0" "$G/configs/c.1/"
+		echo "$UDC" > "$G/UDC"
+	fi
 	while ! ifconfig usb0 192.168.7.2 netmask 255.255.255.0 up 2>/dev/null; do sleep 1; done
 	echo "usb0 up at 192.168.7.2 (host: 192.168.7.1)" | tee /dev/tty1
 	telnetd -l /bin/sh
