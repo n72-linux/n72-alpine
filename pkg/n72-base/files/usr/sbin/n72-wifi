@@ -1,9 +1,10 @@
 #!/bin/sh
-# n72-wifi up|on|off|status: the BCM4325's power sequence around Alpine's
+# n72-wifi up|on|off|ps|status: the BCM4325's power sequence around Alpine's
 # standard Wi-Fi tools (wpa_supplicant service, udhcpc).
 #   up   at boot: wait for wlan0, then join (wpa_supplicant + DHCP)
 #   on   power the card up (bind the SDIO host), then join
 #   off  leave, then power the card down (unbinding the SDIO host removes it)
+#   ps   sync wlan0 power save with USB power (off on USB, on on battery)
 # /run/wifi.off marks it switched off (n72-ui shows the radio as off).
 host=38d00000.mmc
 drv=/sys/bus/platform/drivers/s5l8900-sdio
@@ -26,6 +27,15 @@ tune() {
 	fi
 }
 
+ps_sync() {
+	[ -e /sys/class/net/wlan0 ] || return 0
+	if [ "$(cat /sys/class/power_supply/usb/online 2>/dev/null)" = 1 ]; then
+		iw dev wlan0 set power_save off 2>/dev/null || true
+	else
+		iw dev wlan0 set power_save on 2>/dev/null || true
+	fi
+}
+
 join() {
 	n=0
 	while [ ! -e /sys/class/net/wlan0 ] && [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done
@@ -35,6 +45,7 @@ join() {
 	rc-service -q wpa_supplicant start
 	# stay associated in suspend to idle; a frame for this station wakes the iPod
 	iw phy "$(cat /sys/class/net/wlan0/phy80211/name)" wowlan enable any 2>/dev/null
+	ps_sync
 	pkill -f 'udhcpc -i wlan0' 2>/dev/null
 	udhcpc -i wlan0 -b -p /run/udhcpc.wlan0.pid -x hostname:"$(hostname)" >/dev/null 2>&1
 }
@@ -54,9 +65,11 @@ off)
 	ip link set wlan0 down 2>/dev/null
 	[ -e $drv/$host ] && echo -n $host > $drv/unbind
 	exit 0 ;;
+ps)
+	ps_sync ;;
 status)
 	[ -e /run/wifi.off ] && { echo off; exit 0; }
 	[ -e /sys/class/net/wlan0 ] && echo on || echo absent ;;
 *)
-	echo "usage: n72-wifi up|on|off|status" >&2; exit 2 ;;
+	echo "usage: n72-wifi up|on|off|ps|status" >&2; exit 2 ;;
 esac
