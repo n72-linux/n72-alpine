@@ -13,6 +13,7 @@ echo "n72-kexec: booting new kernel"
 # nothing holds it open for writing (ext4's journal covers the rest).
 rc-service -q watchdog stop 2>/dev/null
 rc-service -q n72-ui stop 2>/dev/null
+rc-service -q n72-usbnet stop 2>/dev/null || /usr/sbin/n72-usb stop 2>/dev/null || true
 # the next kernel expects a running display (the launcher may have left it off)
 P=/sys/devices/platform/soc/38900000.lcd/panel_power
 [ -w $P ] && echo 1 > $P
