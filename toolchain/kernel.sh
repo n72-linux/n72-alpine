@@ -96,11 +96,35 @@ typedef unsigned char n72_sys_uuid_t[16];
 #include <unistd.h>
 #undef uuid_t
 EOF
+# macOS has no O_LARGEFILE or copy_file_range() (used by 7.x gen_init_cpio.c,
+# which already falls back to read/write when copy_file_range returns -1).
+cat > "$H/gen_init_cpio-shim.h" <<'EOF'
+#ifndef N72_GEN_INIT_CPIO_SHIM_H
+#define N72_GEN_INIT_CPIO_SHIM_H
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/types.h>
+#ifndef O_LARGEFILE
+#define O_LARGEFILE 0
+#endif
+static inline ssize_t n72_copy_file_range(int fd_in, off_t *off_in,
+					  int fd_out, off_t *off_out,
+					  size_t len, unsigned int flags)
+{
+	(void)fd_in; (void)off_in; (void)fd_out; (void)off_out;
+	(void)len; (void)flags;
+	errno = ENOSYS;
+	return -1;
+}
+#define copy_file_range n72_copy_file_range
+#endif
+EOF
 kmake() {
 	gmake -C "$KSRC" O="$KOUT" ARCH=arm CROSS_COMPILE=arm-none-eabi- \
 		HOSTCC="$HOSTCC" HOSTCXX="$HOSTCXX" \
 		HOSTCFLAGS="-I$H -I$BREW/opt/openssl@3/include" \
 		HOSTCFLAGS_file2alias.o="-include $H/uuid-shim.h" \
+		HOSTCFLAGS_gen_init_cpio.o="-include $H/gen_init_cpio-shim.h" \
 		HOSTLDFLAGS="-L$BREW/opt/openssl@3/lib" \
 		-j"$J" "$@"
 }
