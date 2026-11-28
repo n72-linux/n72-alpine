@@ -2,7 +2,7 @@
 # Compressed swap in RAM (zram, LZ4), used before the page cache is squeezed.
 description="zram swap"
 
-: ${zram_size:=48M}
+: ${zram_size:=64M}
 
 depend() {
 	after localmount
@@ -14,7 +14,12 @@ start() {
 	ebegin "Starting zram swap ($zram_size)"
 	grep -q lz4 /sys/block/zram0/comp_algorithm 2>/dev/null && echo lz4 > /sys/block/zram0/comp_algorithm
 	echo "$zram_size" > /sys/block/zram0/disksize && mkswap /dev/zram0 >/dev/null &&
-		swapon -p 100 /dev/zram0 && echo 100 > /proc/sys/vm/swappiness
+		swapon -p 100 /dev/zram0 && {
+			echo 160 > /proc/sys/vm/swappiness
+			echo 0 > /proc/sys/vm/page-cluster
+			[ -w /sys/kernel/mm/lru_gen/min_ttl_ms ] && echo 1000 > /sys/kernel/mm/lru_gen/min_ttl_ms
+			[ -w /proc/sys/vm/watermark_boost_factor ] && echo 0 > /proc/sys/vm/watermark_boost_factor
+		}
 	eend $?
 }
 
