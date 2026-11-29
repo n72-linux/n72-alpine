@@ -70,7 +70,7 @@ jobs:
               make -C linux O=/work/build/linux ARCH=arm mrproper >/dev/null 2>&1 || true
               make -C linux O=/work/build/linux ARCH=arm apple_n72_defconfig
               make -C linux O=/work/build/linux ARCH=arm INSTALL_HDR_PATH=/work/build/linux/usr -j1 headers_install
-              N72_CROSS_LINUX=1 N72_SKIP_UI=1 N72_CC=gcc bash n72-alpine/build.sh programs
+              N72_CROSS_LINUX=1 N72_SKIP_UI=1 N72_CC=gcc KHDR=/work/build/linux/usr/include bash n72-alpine/build.sh programs
             '
 
           docker run --rm \
