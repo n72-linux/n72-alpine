@@ -138,7 +138,11 @@ build_programs() {
 			"https://github.com/viveris/uMTP-Responder/archive/refs/tags/umtprd-$umtp_ver.tar.gz"
 		mv "$umtp_tgz.tmp" "$umtp_tgz"
 	fi
-	printf '%s  %s\n' "$umtp_sha" "$umtp_tgz" | shasum -a 256 -c >/dev/null
+	if command -v sha256sum >/dev/null 2>&1; then
+		printf '%s  %s\n' "$umtp_sha" "$umtp_tgz" | sha256sum -c >/dev/null
+	else
+		printf '%s  %s\n' "$umtp_sha" "$umtp_tgz" | shasum -a 256 -c >/dev/null
+	fi
 	rm -rf "$T/umtprd"; mkdir -p "$T/umtprd"
 	tar -xzf "$umtp_tgz" -C "$T/umtprd" --strip-components=1
 	make -C "$T/umtprd" -j"$J" CC="$CC" \
