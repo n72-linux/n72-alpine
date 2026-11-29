@@ -88,7 +88,7 @@ DEBUG_TOOLS="n72-vplane n72amc n72amcdec n72amcenc n72amcmix n72h264 n72mpvd n72
 GLES_DEMOS="es1tri es1cube es1gears es1pixmap es1blendz es1gbm es1gbm.so"
 is_debug_tool() { case " $DEBUG_TOOLS " in *" $1 "*) return 0;; esac; return 1; }
 build_programs() {
-	[ -n "$MAC" ] || { echo "step programs: on the Mac (the compilers are there now)"; exit 1; }
+	[ -n "$MAC" ] || [ "${N72_CROSS_LINUX:-0}" = 1 ] || { echo "step programs: on the Mac (or set N72_CROSS_LINUX=1 on Linux CI)"; exit 1; }
 	[ -f "$KHDR/linux/types.h" ] || { echo "no kernel headers in $KHDR (sh n72-alpine/toolchain/kernel.sh headers)"; exit 1; }
 	say "compiler: $($CC --version | head -1)"
 	say "n72-gles"
@@ -103,7 +103,9 @@ build_programs() {
 		[ -x "$W/n72-gles/$gb/$x" ] && install -m 0755 "$W/n72-gles/$gb/$x" "$GLES_STAGE/usr/bin/"
 	done
 	say "n72-ui"
-	N72_CC="$N72_CC" KHDR="$KHDR" sh "$W/n72-ui/build.sh" | tail -1
+	if [ "${N72_SKIP_UI:-0}" != 1 ] && [ -f "$W/n72-ui/build.sh" ]; then
+		N72_CC="$N72_CC" KHDR="$KHDR" sh "$W/n72-ui/build.sh" | tail -1
+	fi
 	say "device tools"
 	mkdir -p "$TOOLS_OUT"
 	local f
@@ -203,11 +205,23 @@ stage_pkg() {	# stage_pkg NAME: fill $STAGE/NAME with the package's files
 			{ echo "no n72-retro GPL build: sh n72-retro/build.sh retroarch ... apk-gpl"; exit 1; }
 		cp -a "$W/build/n72-retro/out-gpl/." "$d/" ;;
 	n72-touchhle)
-		local th="$W/touchHLE/target/arm-unknown-linux-musleabihf/release/touchHLE"
+		local th="$W/touchHLE/target/arm-unknown-linux-musleabihf/release/touchHLE" ddir
 		[ -x "$th" ] || { echo "no touchHLE binary at $th"; exit 1; }
 		install -Dm 0755 "$th" "$d/usr/bin/touchHLE"
 		[ -f "$W/touchHLE/n72/n72-touchhle" ] && install -Dm 0755 "$W/touchHLE/n72/n72-touchhle" "$d/usr/bin/n72-touchhle"
+		[ -f "$W/touchHLE/n72/n72-ios-tiles" ] && install -Dm 0755 "$W/touchHLE/n72/n72-ios-tiles" "$d/usr/sbin/n72-ios-tiles"
 		[ -f "$W/touchHLE/n72/alsoft.conf" ] && install -Dm 0644 "$W/touchHLE/n72/alsoft.conf" "$d/usr/share/touchhle/alsoft.conf"
+		[ -f "$W/touchHLE/touchHLE_default_options.txt" ] && install -Dm 0644 "$W/touchHLE/touchHLE_default_options.txt" "$d/usr/share/touchhle/touchHLE_default_options.txt"
+		if [ -d "$W/touchHLE/touchHLE_dylibs" ]; then
+			ddir="$d/usr/share/touchhle/touchHLE_dylibs"
+			mkdir -p "$ddir"
+			cp -a "$W/touchHLE/touchHLE_dylibs/." "$ddir/"
+			find "$ddir" -name '*.bak' -delete
+		fi
+		if [ -d "$W/touchHLE/touchHLE_fonts" ]; then
+			mkdir -p "$d/usr/share/touchhle/touchHLE_fonts"
+			cp -a "$W/touchHLE/touchHLE_fonts/." "$d/usr/share/touchhle/touchHLE_fonts/"
+		fi
 		;;
 	n72-tools)
 		mkdir -p "$d/usr/bin"
@@ -251,6 +265,7 @@ mkpkg() {	# mkpkg NAME DESCRIPTION [extra -I fields...]
 	n72-base) lic="MIT AND GPL-3.0-or-later" ;;		# umtprd is GPL-3.0-or-later
 	n72-browser) lic="GPL-2.0-only" ;;			# NetSurf and its front end
 	n72-retro) lic="GPL-3.0-or-later AND GPL-2.0-only AND CC-BY-4.0" ;;
+	n72-touchhle) lic="MPL-2.0 AND GPL-3.0-or-later AND OFL-1.1" ;;
 	n72-firmware) lic="custom" ;;				# Apple's and Broadcom's, local only
 	n72-tools) lic="MIT AND LGPL-2.1-or-later" ;;		# libgstamc.so is the LGPL part
 	n72-gles) lic="MIT AND Apache-2.0" ;;			# Khronos headers

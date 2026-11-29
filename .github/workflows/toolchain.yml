@@ -1,0 +1,65 @@
+name: Build GCC 16.2.0 Cross Toolchain
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - toolchain/build-toolchain.sh
+      - .github/workflows/toolchain.yml
+
+permissions:
+  contents: write
+
+jobs:
+  build-gcc16:
+    runs-on: ubuntu-latest
+    container:
+      image: alpine:3.24
+    steps:
+      - name: Install build dependencies
+        run: |
+          apk add --no-cache \
+            bash build-base gmp-dev mpfr-dev mpc1-dev isl-dev zstd-dev zlib-dev \
+            curl tar xz bzip2 zstd texinfo flex bison gawk diffutils patch \
+            perl python3 git github-cli coreutils
+
+      - name: Checkout n72-alpine
+        uses: actions/checkout@v4
+        with:
+          path: n72-alpine
+
+      - name: Populate armhf sysroot
+        run: sh n72-alpine/toolchain/ci-sysroot.sh
+
+      - name: Build binutils 2.47 + GCC 16.2.0
+        env:
+          N72_TC: /tmp/n72-tc/gcc-16.2.0
+          N72_TC_WORK: /tmp/tc-build
+          N72_SYSROOT: ${{ github.workspace }}/build/alpine/sysroot-armhf
+        run: |
+          sh n72-alpine/toolchain/build-toolchain.sh
+          /tmp/n72-tc/gcc-16.2.0/bin/armv6-alpine-linux-musleabihf-gcc --version | head -1
+          printf 'int main(void){return 0;}\n' > /tmp/test.c
+          printf '#include <iostream>\nint main(){return 0;}\n' > /tmp/test.cpp
+          /tmp/n72-tc/gcc-16.2.0/bin/armv6-alpine-linux-musleabihf-gcc -O2 /tmp/test.c -o /tmp/tc
+          /tmp/n72-tc/gcc-16.2.0/bin/armv6-alpine-linux-musleabihf-g++ -O2 -static-libstdc++ /tmp/test.cpp -o /tmp/tcpp
+          rm -rf /tmp/tc-build /tmp/test.c /tmp/test.cpp /tmp/tc /tmp/tcpp
+
+      - name: Archive & publish toolchain release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rm -f /tmp/n72-tc/gcc-16.2.0/armv6-alpine-linux-musleabihf/sysroot
+          OUT=/tmp/n72-gcc-16.2.0-binutils-2.47-alpine-x86_64.tar.zst
+          tar --zstd -cf "$OUT" -C /tmp/n72-tc gcc-16.2.0
+          (cd /tmp && sha256sum "$(basename "$OUT")" > "$OUT.sha256")
+          ls -lh "$OUT" "$OUT.sha256"
+          cd n72-alpine
+          if gh release view toolchain-gcc-16.2.0 >/dev/null 2>&1; then
+            gh release upload toolchain-gcc-16.2.0 "$OUT" "$OUT.sha256" --clobber
+          else
+            gh release create toolchain-gcc-16.2.0 "$OUT" "$OUT.sha256" \
+              --title "N72 GCC 16.2.0 + Binutils 2.47 (Alpine x86_64 host -> armhf)" \
+              --notes "Prebuilt cross toolchain for n72-linux CI workflows."
+          fi

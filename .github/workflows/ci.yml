@@ -24,25 +24,72 @@ jobs:
           repository: n72-linux/u-boot
           ref: n72
           path: u-boot
+      - uses: actions/checkout@v4
+        with:
+          repository: n72-linux/n72-gles
+          ref: main
+          path: n72-gles
 
-      - name: Verify shell syntax & build containers
+      - name: Determine package version & verify shell syntax
         run: |
           bash -n n72-alpine/build.sh
-          sh -n n72-alpine/aports/build-aport.sh
-          docker build -t n72-alpine n72-alpine/docker
-          docker build -t n72-toolchain -f n72-alpine/docker/Dockerfile.toolchain n72-alpine/docker
+          sh -n n72-alpine/aports/build-aport.sh n72-alpine/toolchain/build-toolchain.sh n72-alpine/toolchain/ci-sysroot.sh n72-alpine/toolchain/ci-fetch-gcc.sh
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "PKG_VER=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          else
+            echo "PKG_VER=0.0.0" >> "$GITHUB_ENV"
+          fi
 
-      - name: Build firmware-free n72-base APK & initramfs-base
+      - name: Cross-build tools, pack APKs, and build firmware-free initramfs-base
+        env:
+          N72_APK_KEY_PEM: ${{ secrets.APK_SIGN_KEY }}
         run: |
+          docker build -t n72-alpine n72-alpine/docker
           docker run --rm --privileged n72-alpine n72-binfmt
-          docker run --rm -v "$PWD:/work" -e N72_FIRMWARE_MODE=none -e N72_ALLOW_NO_UMTPRD=1 n72-alpine bash -c '
-            bash n72-alpine/build.sh package n72-base &&
-            bash n72-alpine/build.sh initramfs &&
-            if gzip -dc /work/build/alpine/initramfs-base.cpio.gz | cpio -t 2>/dev/null | grep -qE "^lib/firmware|dropbear_ed25519_host_key|authorized_keys"; then
-              echo "Forbidden files detected inside initramfs-base.cpio.gz"
-              exit 1
-            fi
-          '
+
+          KEYTMP=$(mktemp -d)
+          chmod 755 "$KEYTMP"
+          if [ -n "$N72_APK_KEY_PEM" ]; then
+            printf '%s\n' "$N72_APK_KEY_PEM" > "$KEYTMP/n72-apk-key.rsa"
+          else
+            openssl genrsa -out "$KEYTMP/n72-apk-key.rsa" 2048 2>/dev/null
+          fi
+          chmod 644 "$KEYTMP/n72-apk-key.rsa"
+
+          docker run --rm \
+            -v "$PWD:/work" \
+            -v "$KEYTMP:/key:ro" \
+            alpine:3.24 sh -e -c '
+              apk add --no-cache bash make curl tar zstd python3 openssl e2fsprogs cpio gzip pkgconf findutils
+              cd /work
+              sh n72-alpine/toolchain/ci-sysroot.sh gstreamer-dev gst-plugins-base-dev fdk-aac-dev mpg123-dev libdrm-dev
+              sh n72-alpine/toolchain/ci-fetch-gcc.sh
+              export PATH="/work/toolchain/gcc-16.2.0/bin:$PATH"
+              export N72_SYSROOT=/work/build/alpine/sysroot-armhf
+              mkdir -p build/linux
+              make -C linux O=/work/build/linux ARCH=arm mrproper >/dev/null 2>&1 || true
+              make -C linux O=/work/build/linux ARCH=arm apple_n72_defconfig
+              make -C linux O=/work/build/linux ARCH=arm INSTALL_HDR_PATH=/work/build/linux/usr -j1 headers_install
+              N72_CROSS_LINUX=1 N72_SKIP_UI=1 N72_CC=gcc bash n72-alpine/build.sh programs
+            '
+
+          docker run --rm \
+            -v "$PWD:/work" \
+            -v "$KEYTMP:/key:ro" \
+            -e N72_FIRMWARE_MODE=none \
+            -e N72_PKG_VER="${PKG_VER}" \
+            -e N72_APK_KEY=/key/n72-apk-key.rsa \
+            n72-alpine bash -e -c '
+              bash n72-alpine/build.sh package n72-base &&
+              bash n72-alpine/build.sh package n72-tools &&
+              bash n72-alpine/build.sh package n72-debug &&
+              bash n72-alpine/build.sh initramfs &&
+              if gzip -dc /work/build/alpine/initramfs-base.cpio.gz | cpio -t 2>/dev/null | grep -qE "^lib/firmware|dropbear_ed25519_host_key|authorized_keys"; then
+                echo "Forbidden files detected inside initramfs-base.cpio.gz"
+                exit 1
+              fi
+            '
+          rm -rf "$KEYTMP"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -50,3 +97,22 @@ jobs:
           path: |
             build/alpine/initramfs-base.cpio.gz
             build/alpine/repo/armhf/n72-base-*.apk
+            build/alpine/repo/armhf/n72-tools-*.apk
+            build/alpine/repo/armhf/n72-debug-*.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: n72-alpine-apks
+          path: |
+            build/alpine/repo/armhf/n72-base-*.apk
+            build/alpine/repo/armhf/n72-tools-*.apk
+            build/alpine/repo/armhf/n72-debug-*.apk
+
+  publish-apk:
+    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_APK_PUBLISH == 'true'
+    needs: build-images-and-base
+    uses: n72-linux/.github/.github/workflows/publish-apk.yml@main
+    with:
+      package_name: n72-alpine
+      artifact_name: n72-alpine-apks
+    secrets: inherit

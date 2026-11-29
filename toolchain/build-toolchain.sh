@@ -37,13 +37,17 @@ SYSROOT_SRC=${N72_SYSROOT:-$W/build/alpine/sysroot-armhf}
 PREFIX=${N72_TC:-$W/toolchain/gcc-$GCC_VER}
 WORK=${N72_TC_WORK:-$W/toolchain/build}
 BREW=${HOMEBREW_PREFIX:-/opt/homebrew}
-J=${J:-$(sysctl -n hw.ncpu)}
+UNAME_S=$(uname -s)
+J=${J:-$(nproc 2>/dev/null || sysctl -n hw.ncpu)}
+MAKE=${MAKE:-$(command -v gmake || echo make)}
 
 [ -f "$SYSROOT_SRC/usr/include/stdio.h" ] || { echo "no sysroot at $SYSROOT_SRC"; exit 1; }
-for p in gmp mpfr libmpc isl zstd; do
-	[ -d "$BREW/opt/$p" ] || { echo "brew install $p"; exit 1; }
-done
-command -v gmake >/dev/null || { echo "brew install make"; exit 1; }
+if [ "$UNAME_S" = Darwin ]; then
+	for p in gmp mpfr libmpc isl zstd; do
+		[ -d "$BREW/opt/$p" ] || { echo "brew install $p"; exit 1; }
+	done
+	command -v gmake >/dev/null || { echo "brew install make"; exit 1; }
+fi
 
 mkdir -p "$WORK" "$PREFIX/$TARGET"
 # The sysroot is reached through the prefix, so gcc and ld find it relative
@@ -51,9 +55,17 @@ mkdir -p "$WORK" "$PREFIX/$TARGET"
 ln -sfn "$SYSROOT_SRC" "$PREFIX/$TARGET/sysroot"
 SYSROOT="$PREFIX/$TARGET/sysroot"
 
+sha256_check() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum -c - >/dev/null
+	else
+		shasum -a 256 -c - >/dev/null
+	fi
+}
+
 fetch() {	# url file sha256
 	[ -f "$2" ] || curl -fL --retry 3 -o "$2.part" "$1" && { [ -f "$2" ] || mv "$2.part" "$2"; }
-	echo "$3  $2" | shasum -a 256 -c - >/dev/null || { echo "checksum mismatch: $2"; exit 1; }
+	echo "$3  $2" | sha256_check || { echo "checksum mismatch: $2"; exit 1; }
 }
 cd "$WORK"
 fetch "$GNU/binutils/binutils-$BU_VER.tar.bz2" "binutils-$BU_VER.tar.bz2" "$BU_SHA"
@@ -62,7 +74,12 @@ fetch "$GNU/gcc/gcc-$GCC_VER/gcc-$GCC_VER.tar.xz" "gcc-$GCC_VER.tar.xz" "$GCC_SH
 [ -d "gcc-$GCC_VER" ] || tar xJf "gcc-$GCC_VER.tar.xz"
 
 export PATH="$PREFIX/bin:$PATH"
-export PKG_CONFIG_PATH="$BREW/opt/zstd/lib/pkgconfig"
+if [ "$UNAME_S" = Darwin ]; then
+	export PKG_CONFIG_PATH="$BREW/opt/zstd/lib/pkgconfig"
+	GCC_DEP_ARGS="--with-gmp=$BREW/opt/gmp --with-mpfr=$BREW/opt/mpfr --with-mpc=$BREW/opt/libmpc --with-isl=$BREW/opt/isl --with-zstd=$BREW/opt/zstd"
+else
+	GCC_DEP_ARGS=
+fi
 
 if [ ! -x "$PREFIX/bin/$TARGET-ld" ]; then
 	echo "== binutils $BU_VER"
@@ -75,9 +92,9 @@ if [ ! -x "$PREFIX/bin/$TARGET-ld" ]; then
 		--enable-deterministic-archives --enable-default-hash-style=gnu \
 		--enable-relro --enable-default-execstack=no \
 		--with-system-zlib --with-zstd \
-		MAKEINFO=true > configure.log 2>&1
-	gmake -j"$J" MAKEINFO=true > make.log 2>&1
-	gmake install MAKEINFO=true > install.log 2>&1
+		MAKEINFO=true > configure.log 2>&1 || { cat configure.log; exit 1; }
+	"$MAKE" -j"$J" MAKEINFO=true > make.log 2>&1 || { tail -n 80 make.log; exit 1; }
+	"$MAKE" install MAKEINFO=true > install.log 2>&1 || { tail -n 80 install.log; exit 1; }
 	cd ..
 fi
 
@@ -97,13 +114,11 @@ if [ ! -x "$PREFIX/bin/$TARGET-gcc" ]; then
 		--disable-libgomp --disable-libcc1 \
 		--enable-shared --enable-threads --enable-tls --with-pic \
 		--with-linker-hash-style=gnu --with-system-zlib \
-		--with-gmp="$BREW/opt/gmp" --with-mpfr="$BREW/opt/mpfr" \
-		--with-mpc="$BREW/opt/libmpc" --with-isl="$BREW/opt/isl" \
-		--with-zstd="$BREW/opt/zstd" \
+		$GCC_DEP_ARGS \
 		--with-pkgversion="N72 $GCC_VER" \
-		MAKEINFO=true > configure.log 2>&1
-	gmake -j"$J" MAKEINFO=true > make.log 2>&1
-	gmake install-strip MAKEINFO=true > install.log 2>&1
+		MAKEINFO=true > configure.log 2>&1 || { cat configure.log; exit 1; }
+	"$MAKE" -j"$J" MAKEINFO=true > make.log 2>&1 || { tail -n 80 make.log; exit 1; }
+	"$MAKE" install-strip MAKEINFO=true > install.log 2>&1 || { tail -n 80 install.log; exit 1; }
 	cd ..
 fi
 

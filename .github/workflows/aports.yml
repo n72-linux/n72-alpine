@@ -1,0 +1,111 @@
+name: Custom Aports
+
+on:
+  workflow_dispatch:
+    inputs:
+      aport:
+        description: "Aport to build ('all' builds every custom aport)"
+        required: false
+        default: all
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - aports/**
+      - .github/workflows/aports.yml
+    tags: ["v*"]
+
+jobs:
+  build-aport:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        aport:
+          - n72-yt
+          - bluez-alsa
+          - sdl2
+          - musl
+          - gst-plugins-base
+          - gst-plugins-good
+          - gst-plugins-bad
+    steps:
+      - name: Check requested aport filter
+        id: filter
+        run: |
+          req="${{ github.event.inputs.aport || 'all' }}"
+          if [ "$req" = "all" ] || [ "$req" = "${{ matrix.aport }}" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.filter.outputs.run == 'true'
+        with:
+          path: n72-alpine
+
+      - name: Build ${{ matrix.aport }} (armhf under qemu)
+        if: steps.filter.outputs.run == 'true'
+        env:
+          N72_APK_KEY_PEM: ${{ secrets.APK_SIGN_KEY }}
+        run: |
+          docker build -t n72-alpine n72-alpine/docker
+          docker run --rm --privileged n72-alpine n72-binfmt
+
+          KEYTMP=$(mktemp -d)
+          chmod 755 "$KEYTMP"
+          if [ -n "$N72_APK_KEY_PEM" ]; then
+            printf '%s\n' "$N72_APK_KEY_PEM" > "$KEYTMP/n72-apk-key.rsa"
+          else
+            openssl genrsa -out "$KEYTMP/n72-apk-key.rsa" 2048 2>/dev/null
+          fi
+          chmod 644 "$KEYTMP/n72-apk-key.rsa"
+
+          docker run --rm --privileged \
+            -v "$PWD:/work" \
+            -v "$KEYTMP:/key:ro" \
+            -e N72_APK_KEY=/key/n72-apk-key.rsa \
+            n72-alpine sh n72-alpine/aports/build-aport.sh "${{ matrix.aport }}"
+          rm -rf "$KEYTMP"
+
+          mkdir -p out-apks
+          for apk in build/alpine/repo/armhf/*.apk; do
+            case "$(basename "$apk")" in
+              *-dev-[0-9]*.apk|*-doc-[0-9]*.apk|*-dbg-[0-9]*.apk|*-static-[0-9]*.apk)
+                continue ;;
+            esac
+            cp "$apk" out-apks/
+          done
+          ls -lh out-apks/
+
+      - uses: actions/upload-artifact@v4
+        if: steps.filter.outputs.run == 'true'
+        with:
+          name: aport-${{ matrix.aport }}
+          path: out-apks/*.apk
+
+  collect-apks:
+    needs: build-aport
+    if: always() && (needs.build-aport.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: aport-*
+          path: collected-apks
+          merge-multiple: true
+      - run: ls -lh collected-apks/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: n72-aports-apks
+          path: collected-apks/*.apk
+
+  publish-aports:
+    needs: collect-apks
+    if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && vars.ENABLE_APK_PUBLISH == 'true'
+    uses: n72-linux/.github/.github/workflows/publish-apk.yml@main
+    with:
+      package_name: n72-aports
+      artifact_name: n72-aports-apks
+    secrets: inherit
