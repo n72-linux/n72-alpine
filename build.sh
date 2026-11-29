@@ -453,14 +453,16 @@ ttySAC0::respawn:/bin/sh
 	mkdir -p "$R/root/Videos" "$R/root/Music" "$R/root/Pictures"
 	[ -f "$R/usr/share/n72-ui/demo.mp4" ] && ln -sf /usr/share/n72-ui/demo.mp4 "$R/root/Videos/Demo.mp4"
 
-	# SSH: keys only
+	# SSH: keys only (local mode only — never embed private keys in public -base images)
 	echo 'DROPBEAR_OPTS="-s"' > "$R/etc/conf.d/dropbear"
 	mkdir -p "$R/etc/dropbear"
-	[ -f "$LOCAL/n72-dropbear-host-key" ] &&
-		install -m 0600 "$LOCAL/n72-dropbear-host-key" "$R/etc/dropbear/dropbear_ed25519_host_key"
-	if [ -f "$LOCAL/n72-authorized_keys" ]; then
-		install -d -m 0700 "$R/root/.ssh"
-		install -m 0600 "$LOCAL/n72-authorized_keys" "$R/root/.ssh/authorized_keys"
+	if [ "$N72_FIRMWARE_MODE" = local ]; then
+		[ -f "$LOCAL/n72-dropbear-host-key" ] &&
+			install -m 0600 "$LOCAL/n72-dropbear-host-key" "$R/etc/dropbear/dropbear_ed25519_host_key"
+		if [ -f "$LOCAL/n72-authorized_keys" ]; then
+			install -d -m 0700 "$R/root/.ssh"
+			install -m 0600 "$LOCAL/n72-authorized_keys" "$R/root/.ssh/authorized_keys"
+		fi
 	fi
 
 	# Wi-Fi: this iPod's networks; networks added in Settings are saved
