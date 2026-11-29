@@ -60,7 +60,7 @@ jobs:
             -v "$PWD:/work" \
             -v "$KEYTMP:/key:ro" \
             alpine:3.24 sh -e -c '
-              apk add --no-cache bash make curl tar zstd python3 openssl e2fsprogs cpio gzip pkgconf findutils
+              apk add --no-cache bash build-base bison flex rsync make curl tar zstd python3 openssl e2fsprogs cpio gzip pkgconf findutils
               cd /work
               sh n72-alpine/toolchain/ci-sysroot.sh gstreamer-dev gst-plugins-base-dev fdk-aac-dev mpg123-dev libdrm-dev
               sh n72-alpine/toolchain/ci-fetch-gcc.sh

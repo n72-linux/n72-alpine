@@ -13,6 +13,10 @@ SYSROOT=${N72_SYSROOT:-$W/build/alpine/sysroot-armhf}
 
 [ -d "$SYSROOT/usr/include" ] || { echo "ci-fetch-gcc: sysroot not populated at $SYSROOT" >&2; exit 1; }
 
+if command -v apk >/dev/null 2>&1; then
+	apk add -q --no-cache gmp-dev mpfr-dev mpc1-dev isl-dev zstd-libs zlib
+fi
+
 mkdir -p "$(dirname "$TC")" /tmp/n72-tc-dl
 curl -fL --retry 3 -o "/tmp/n72-tc-dl/$ASSET" "$BASE_URL/$ASSET"
 curl -fL --retry 3 -o "/tmp/n72-tc-dl/$ASSET.sha256" "$BASE_URL/$ASSET.sha256"
